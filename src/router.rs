@@ -667,6 +667,7 @@ impl Router {
         let used = snapshot.used;
         let orders = snapshot.live;
 
+        let mut active_order_count = 0;
         let mut bucket_order_count = 0;
         let mut starving_order_count = 0;
         let mut target_hashrate = HashRate::ZERO;
@@ -677,6 +678,7 @@ impl Router {
 
         let mut active_addresses: HashSet<&Address<NetworkUnchecked>> = HashSet::new();
         let mut active_workers: HashSet<&str> = HashSet::new();
+        let mut active_last_share: Option<Instant> = None;
 
         let mut active = Stats::new();
         let mut live = Stats::new();
@@ -688,6 +690,17 @@ impl Router {
 
             match order.status() {
                 OrderStatus::Active => {
+                    active_order_count += 1;
+                    active_addresses.insert(username.address());
+                    active_workers.insert(username.as_str());
+
+                    if stats
+                        .last_share
+                        .is_some_and(|last| active_last_share.is_none_or(|current| last > current))
+                    {
+                        active_last_share = stats.last_share;
+                    }
+
                     if !order.is_sink() {
                         bucket_order_count += 1;
                         let measured = order.hashrate_1m(now);
@@ -705,8 +718,6 @@ impl Router {
                             surplus_hashrate += order.hashrate_surplus(measured);
                         }
 
-                        active_addresses.insert(username.address());
-                        active_workers.insert(username.as_str());
                         active.absorb(stats.clone(), now);
                     }
                 }
@@ -715,9 +726,7 @@ impl Router {
                 _ => {}
             }
 
-            if !order.is_sink() {
-                traffic.absorb(stats.clone(), now);
-            }
+            traffic.absorb(stats.clone(), now);
 
             live.absorb(stats, now);
         }
@@ -790,11 +799,12 @@ impl Router {
             target_hashrate,
             deficit_hashrate,
             surplus_hashrate,
+            bucket_order_count,
             starving_order_count,
             upstream: UpstreamStats {
                 users: active_addresses.len(),
                 workers: active_workers.len(),
-                orders: bucket_order_count,
+                orders: active_order_count,
                 pending,
                 disconnected,
                 disconnects_1h: upstream_disconnects,
@@ -814,7 +824,8 @@ impl Router {
                 accepted_work: active.accepted_work,
                 rejected_work: active.rejected_work,
                 best_share: active.best_share,
-                last_share: active.last_share_epoch_secs(now),
+                last_share: active_last_share
+                    .map(|time| epoch::instant_to_epoch_secs(time, now) as u64),
                 totals,
             },
             downstream: DownstreamStats::from_metatron(metatron, now),
@@ -1105,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn status_excludes_sinks_from_traffic_plane() {
+    fn status_sinks_included_in_traffic_except_active_share_counters() {
         let router = test_router();
         let sink = test_order(0, None, OrderStatus::Active, &router.metatron);
         add_orders(router.as_ref(), [sink.clone()]);
@@ -1115,14 +1126,23 @@ mod tests {
             Difficulty::from(1.0),
             Difficulty::from(1.0),
         );
+        router
+            .metatron
+            .record_order_rejected(sink.id, Difficulty::from(1.0));
 
         let status = router.status();
-        assert_eq!(status.upstream.orders, 0);
-        assert_eq!(status.upstream.users, 0);
-        assert_eq!(status.upstream.workers, 0);
+        assert_eq!(status.bucket_order_count, 0);
+        assert_eq!(status.upstream.orders, 1);
+        assert_eq!(status.upstream.users, 1);
+        assert_eq!(status.upstream.workers, 1);
+        assert!(status.upstream.last_share.is_some());
         assert_eq!(status.upstream.accepted_shares, 0);
-        assert_eq!(status.upstream.hashrate_1m, HashRate::ZERO);
+        assert_eq!(status.upstream.rejected_shares, 0);
+        assert_eq!(status.upstream.accepted_work, HashWork::ZERO);
+        assert_eq!(status.upstream.rejected_work, HashWork::ZERO);
+        assert_eq!(status.upstream.best_share, None);
         assert_eq!(status.upstream.totals.accepted_shares, 1);
+        assert_eq!(status.upstream.totals.rejected_shares, 1);
         assert_eq!(status.upstream.totals.orders, 1);
         assert_eq!(status.upstream.totals.users, 1);
     }
@@ -1157,6 +1177,7 @@ mod tests {
 
         let status = router.status();
 
+        assert_eq!(status.bucket_order_count, 1);
         assert_eq!(status.upstream.best_share, Some(Difficulty::from(100.0e12)));
         assert_eq!(
             status.upstream.totals.best_share,
@@ -1190,20 +1211,20 @@ mod tests {
     }
 
     #[test]
-    fn status_traffic_hashrate_excludes_sinks() {
+    fn status_traffic_hashrate_includes_sinks() {
         let router = test_router();
         let sink = test_order(0, None, OrderStatus::Active, &router.metatron);
         add_orders(router.as_ref(), [sink.clone()]);
         set_hashrate(&router.metatron, &sink);
 
-        assert_eq!(router.status().upstream.hashrate_1m, HashRate::ZERO);
+        assert!(router.status().upstream.hashrate_1m > HashRate::ZERO);
 
         sink.terminate(OrderStatus::Cancelled);
         sink.clear_dirty();
         router.retire_orders();
 
         assert_eq!(router.book.cold_count(), 1);
-        assert_eq!(router.status().upstream.hashrate_1m, HashRate::ZERO);
+        assert!(router.status().upstream.hashrate_1m > HashRate::ZERO);
     }
 
     #[test]

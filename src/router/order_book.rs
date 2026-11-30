@@ -67,10 +67,6 @@ impl ColdTotals {
         self.addresses
             .insert(entry.upstream_target.username().address().clone());
 
-        if entry.bucket.is_none() {
-            return;
-        }
-
         match Stats::from_entry(stats.clone()) {
             Ok(stats) => self.traffic.absorb(stats, Instant::now()),
             Err(err) => warn!("Skipping traffic for cold order {id} with invalid stats: {err:#}"),
@@ -833,12 +829,16 @@ mod tests {
         );
         set_hashrate(&router.metatron, &bucket);
         let bucket = bucket.to_entry();
+        let sink = test_order(3, None, OrderStatus::Expired, &router.metatron);
+        set_hashrate(&router.metatron, &sink);
+        let sink = sink.to_entry();
 
         let mut orders = router.book.orders().write();
 
         orders.add_cold(0, first);
         orders.add_cold(1, second);
         orders.add_cold(2, bucket);
+        orders.add_cold(3, sink);
 
         let totals = orders.cold_totals();
         assert_eq!(totals.accepted_shares, 3);
@@ -846,7 +846,7 @@ mod tests {
         assert!(totals.last_share_secs.is_some());
         assert_eq!(totals.addresses.len(), 1);
         assert!(totals.traffic.hashrate_1m(Instant::now()) > HashRate::ZERO);
-        assert_eq!(orders.cold_count(), 3);
+        assert_eq!(orders.cold_count(), 4);
 
         orders.remove_cold(0);
 
@@ -854,18 +854,22 @@ mod tests {
         assert_eq!(totals.accepted_shares, 2);
         assert_eq!(totals.addresses.len(), 1);
         assert!(totals.traffic.hashrate_1m(Instant::now()) > HashRate::ZERO);
-        assert_eq!(orders.cold_count(), 2);
+        assert_eq!(orders.cold_count(), 3);
+
+        orders.remove_cold(0);
+        assert_eq!(orders.cold_totals().accepted_shares, 2);
 
         orders.remove_cold(2);
+        assert!(orders.cold_totals().traffic.hashrate_1m(Instant::now()) > HashRate::ZERO);
 
+        orders.remove_cold(1);
+        assert!(orders.cold_totals().traffic.hashrate_1m(Instant::now()) > HashRate::ZERO);
+
+        orders.remove_cold(3);
         assert_eq!(
             orders.cold_totals().traffic.hashrate_1m(Instant::now()),
             HashRate::ZERO,
         );
-
-        orders.remove_cold(0);
-
-        assert_eq!(orders.cold_totals().accepted_shares, 2);
     }
 
     #[test]

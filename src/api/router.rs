@@ -28,6 +28,7 @@ pub struct RouterStatus {
     pub target_hashrate: HashRate,
     pub deficit_hashrate: HashRate,
     pub surplus_hashrate: HashRate,
+    pub bucket_order_count: usize,
     pub starving_order_count: usize,
     pub upstream: UpstreamStats,
     pub downstream: DownstreamStats,
