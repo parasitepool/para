@@ -34,7 +34,9 @@ jobs:
     - uses: Swatinem/rust-cache@v2
 
     - name: Clippy
-      run: cargo clippy --all --all-targets
+      run: |
+        cargo clippy --all --all-targets
+        cargo clippy -p sv2 --no-default-features --all-targets
 
     - name: Format
       run: cargo fmt --all -- --check
@@ -61,7 +63,9 @@ jobs:
         ./bin/install-bitcoin-core-linux
 
     - name: Test
-      run: cargo test --all
+      run: |
+        cargo test --all
+        cargo test -p sv2 --no-default-features
 
   test:
     strategy:
@@ -83,7 +87,9 @@ jobs:
     - uses: Swatinem/rust-cache@v2
 
     - name: Test
-      run: cargo test --all
+      run: |
+        cargo test --all
+        cargo test -p sv2 --no-default-features
 
   ckpool:
     runs-on: ubuntu-latest

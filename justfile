@@ -17,10 +17,12 @@ fmt:
 
 clippy:
   cargo clippy --all --all-targets -- --deny warnings
+  cargo clippy -p sv2 --no-default-features --all-targets -- --deny warnings
 
 ci: clippy
-  cargo fmt -- --check
+  cargo fmt --all -- --check
   cargo test --all
+  cargo test -p sv2 --no-default-features
 
 ignored:
   cargo test --all -- --ignored

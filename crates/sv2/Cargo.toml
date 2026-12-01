@@ -1,0 +1,32 @@
+[package]
+name = "sv2"
+version = "0.0.1"
+description = "Stratum V2 protocol types, Noise NX transport and codec"
+repository = "https://github.com/parasitepool/para/tree/master/crates/sv2"
+readme = "README.md"
+license.workspace = true
+
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio", "dep:tokio-util", "dep:bytes"]
+
+[dependencies]
+bitcoin.workspace = true
+bitflags = "2"
+bytes = { version = "1", optional = true }
+chacha20poly1305 = { version = "0.10", default-features = false }
+derive_more = { workspace = true, features = ["from"] }
+rand.workspace = true
+snafu.workspace = true
+tokio = { workspace = true, features = ["io-util"], optional = true }
+tokio-util = { workspace = true, features = ["codec"], optional = true }
+zeroize = "1"
+
+[dev-dependencies]
+futures.workspace = true
+pretty_assertions = "1.4.1"
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }

@@ -36,7 +36,9 @@ jobs:
         restore-keys: lint-
 
     - name: Clippy
-      run: cargo clippy --all --all-targets
+      run: |
+        cargo clippy --all --all-targets
+        cargo clippy -p sv2 --no-default-features --all-targets
 
     - name: Format
       run: cargo fmt --all -- --check
@@ -49,7 +51,7 @@ jobs:
           # Remove incremental compilation data and examples
           rm -rf "$profile"/incremental "$profile"/examples "$profile"/.cargo-lock
           # Remove workspace crate artifacts (recompiled every run)
-          for crate in para harness stratum; do
+          for crate in para harness stratum sv2; do
             rm -rf "$profile"/build/${crate}-*
             rm -rf "$profile"/.fingerprint/${crate}-*
             rm -f "$profile"/deps/${crate}-* "$profile"/deps/lib${crate}-*
@@ -94,6 +96,7 @@ jobs:
     - name: Test
       run: |
         cargo test --all
+        cargo test -p sv2 --no-default-features
 
     - name: Clean Cache
       if: steps.cargo-cache.outputs.cache-hit != 'true'
@@ -101,7 +104,7 @@ jobs:
         for profile in target/debug target/release; do
           [ -d "$profile" ] || continue
           rm -rf "$profile"/incremental "$profile"/examples "$profile"/.cargo-lock
-          for crate in para harness stratum; do
+          for crate in para harness stratum sv2; do
             rm -rf "$profile"/build/${crate}-*
             rm -rf "$profile"/.fingerprint/${crate}-*
             rm -f "$profile"/deps/${crate}-* "$profile"/deps/lib${crate}-*
