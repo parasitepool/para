@@ -1,4 +1,9 @@
-use {super::*, controller::Controller, hasher::Hasher, metrics::Metrics, stratum::client::Client};
+use {
+    super::*,
+    controller::{Backend, Controller},
+    hasher::Hasher,
+    metrics::Metrics,
+};
 
 mod controller;
 mod hasher;
@@ -19,6 +24,8 @@ pub(crate) struct Miner {
     username: Username,
     #[arg(long, help = "Stratum <PASSWORD>.")]
     password: Option<String>,
+    #[arg(long, help = "SV2 server <AUTHORITY_PUBKEY> (enables Stratum V2).")]
+    authority_pubkey: Option<AuthorityPublicKey>,
     #[arg(
         long,
         value_enum,
@@ -52,13 +59,23 @@ impl Miner {
             self.stratum_endpoint, self.username
         );
 
-        let client = Client::new(
-            ensure_port(&self.stratum_endpoint),
-            self.username.clone(),
-            self.password.clone(),
-            USER_AGENT.into(),
-            Duration::from_secs(10),
-        );
+        let endpoint = ensure_port(&self.stratum_endpoint);
+
+        let backend = if let Some(authority) = self.authority_pubkey {
+            Backend::Sv2 {
+                endpoint,
+                transport: sv2::client::Transport::Noise(authority),
+                timeout: Duration::from_secs(10),
+            }
+        } else {
+            Backend::Stratum(stratum::client::Client::new(
+                endpoint,
+                self.username.clone(),
+                self.password.clone(),
+                USER_AGENT.into(),
+                Duration::from_secs(10),
+            ))
+        };
 
         let mut system = System::new()?;
         system.refresh_cpu_all();
@@ -74,7 +91,7 @@ impl Miner {
         info!("CPU cores to use: {}", cpu_cores);
 
         let shares = Controller::run(
-            client,
+            backend,
             self.username.clone(),
             cpu_cores,
             self.throttle,
@@ -111,6 +128,18 @@ mod tests {
                 --username bc1q8jx6g9ujlqmdx3jnt3ap6ll2fdwqjdkdgs959m.worker1.aed48ef@parasite.sati.pro \
                 --password x",
         );
+    }
+
+    #[test]
+    fn parse_args_with_authority_pubkey() {
+        let key = "9bXiEd8boQVhq7WddEcERUL5tyyJVFYdU8th3HfbNXK3Yw6GRXh";
+        let miner = parse_miner_args(&format!(
+            "para miner parasite.wtf:34254 \
+                --username bc1q8jx6g9ujlqmdx3jnt3ap6ll2fdwqjdkdgs959m.worker1 \
+                --authority-pubkey {key}"
+        ));
+
+        assert_eq!(miner.authority_pubkey.unwrap().to_string(), key);
     }
 
     #[test]

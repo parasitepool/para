@@ -39,6 +39,9 @@ pub use {
 #[cfg(feature = "tokio")]
 pub use transport::{PlaintextCodec, handshake_initiator, handshake_responder};
 
+#[cfg(feature = "client")]
+pub mod client;
+
 mod common;
 mod error;
 mod frame;

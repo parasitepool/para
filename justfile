@@ -149,6 +149,7 @@ wallet +args='balance':
 miner port='42069': 
   cargo run --release -- miner \
     127.0.0.1:{{port}} \
+    --authority-pubkey 9bEd2kDd9rwAoxZEHGsXUZU13NgpbaTTDLgPN889Setjuyc4JST \
     --username tb1pp8d9pmzh7l7ptk5n5rav8cxze74ktassddjgaz8lgcn8p9ztzqhs6x9cl8.miner \
     --password x \
     --cpu-cores 10

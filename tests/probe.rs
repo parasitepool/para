@@ -1,7 +1,10 @@
 use {
     super::*,
     bitcoin::Amount,
-    para::{COIN_VALUE, subcommand::probe::Output},
+    para::{
+        COIN_VALUE,
+        subcommand::probe::{Output, Protocol},
+    },
 };
 
 #[tokio::test]
@@ -75,6 +78,86 @@ async fn probe_with_ckpool() {
     assert_eq!(coinbase.outputs[1].address.as_deref(), Some(POOL_ADDRESS));
 
     assert_eq!(stdout.status.code(), Some(0));
+}
+
+#[tokio::test]
+#[timeout(300000)]
+#[ignore]
+#[serial(heavy)]
+async fn probe_sv2_with_ckpool() {
+    let bitcoind = bitcoind();
+    let ckpool = TestCkpool::spawn(&bitcoind).await;
+
+    let sv2_endpoint = ckpool.sv2_endpoint();
+    let authority_pubkey = ckpool.sv2_authority_pubkey();
+
+    let probe = CommandBuilder::new(format!(
+        "probe {sv2_endpoint} --username {} --authority-pubkey {authority_pubkey} --raw",
+        signet_username()
+    ))
+    .spawn();
+
+    let stdout = probe.wait_with_output().unwrap();
+    assert_eq!(stdout.status.code(), Some(0));
+    let raw: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&stdout.stdout)).unwrap();
+    assert!(raw["job_id"].is_u64());
+    assert!(raw["clean_jobs"].as_bool().unwrap());
+
+    let probe = CommandBuilder::new(format!(
+        "probe {sv2_endpoint} --username {} --authority-pubkey {authority_pubkey}",
+        signet_username()
+    ))
+    .spawn();
+
+    let stdout = probe.wait_with_output().unwrap();
+    assert_eq!(stdout.status.code(), Some(0));
+    let output = serde_json::from_str::<Output>(&String::from_utf8_lossy(&stdout.stdout)).unwrap();
+
+    assert_eq!(output.protocol, Some(Protocol::Stratum2));
+
+    let dns = output.dns.unwrap();
+    assert!(!dns.resolved.is_empty());
+    assert!(dns.lookup_ms >= 0.0);
+
+    let tcp = output.tcp.unwrap();
+    assert_eq!(
+        tcp.upstream_address.port(),
+        sv2_endpoint
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    );
+    assert!(tcp.connect_ms >= 0.0);
+
+    let noise = output.noise.unwrap();
+    assert!(noise.handshake_ms >= 0.0);
+    assert_eq!(noise.authority_pubkey, authority_pubkey.to_string());
+
+    let setup = output.setup.unwrap();
+    assert!(setup.rtt_ms >= 0.0);
+    assert_eq!(setup.used_version, 2);
+
+    let channel = output.channel.unwrap();
+    assert!(channel.rtt_ms >= 0.0);
+    assert!(!channel.extranonce_prefix.is_empty());
+    assert!(channel.extranonce_size > 0);
+
+    let notify = output.notify.unwrap();
+    assert!(notify.wait_ms >= 0.0);
+    assert!(notify.network_difficulty > Difficulty::from(0.00001));
+    assert!(notify.clean_jobs);
+    assert!(notify.ntime_human.contains('T'));
+    assert!(notify.ntime_skew_seconds.abs() < 600);
+
+    let coinbase = output.coinbase.unwrap();
+    assert!(coinbase.size_bytes > 0);
+    assert!(coinbase.outputs.len() >= 2);
+    assert_eq!(coinbase.outputs[0].value, Amount::from_sat(COIN_VALUE));
+    assert_eq!(coinbase.outputs[0].address.as_deref(), Some(SIGNET_ADDRESS));
+    assert_eq!(coinbase.outputs[1].address.as_deref(), Some(POOL_ADDRESS));
 }
 
 #[tokio::test]

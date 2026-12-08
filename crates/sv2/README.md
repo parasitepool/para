@@ -100,9 +100,19 @@ Helpers
 Feature Flags
 -------------
 
-| Flag    | Description                                          | Default |
-|---------|------------------------------------------------------|---------|
-| `tokio` | Async Noise handshake helpers and `tokio_util` codecs | On      |
+| Flag     | Description                                                    | Default |
+|----------|----------------------------------------------------------------|---------|
+| `tokio`  | Async Noise handshake helpers and `tokio_util` codecs          | On      |
+| `client` | Async SV2 Mining client (`sv2::client`) for extended channels  | Off     |
+
+Client
+------
+
+Enabling the `client` feature adds `sv2::client`, a Tokio-based SV2 mining client:
+
+- `Client::connect` / `Client::connect_with_cancel` establish a Noise NX (or plaintext) TCP connection and spawn independent reader and batched writer tasks that shut down automatically when the `Client` is dropped or cancelled.
+- `ChannelTracker` tracks `NewExtendedMiningJob`, `SetNewPrevHash`, `SetTarget`, `SetExtranoncePrefix`, and `SetGroupChannel` transitions for an opened extended channel.
+- The client supports **extended mining channels only** (`OpenExtendedMiningChannel` / `SubmitSharesExtended`). Standard channel wire types remain in the top-level crate for server implementations.
 
 Examples
 --------

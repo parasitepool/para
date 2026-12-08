@@ -1,4 +1,261 @@
-use super::*;
+use {super::*, bitcoin::TxMerkleNode};
+
+pub(crate) enum Backend {
+    Stratum(stratum::client::Client),
+    Sv2 {
+        endpoint: String,
+        transport: sv2::client::Transport,
+        timeout: Duration,
+    },
+}
+
+enum Session {
+    Stratum {
+        client: stratum::client::Client,
+        events: stratum::client::EventReceiver,
+        enonce1: Extranonce,
+        version_mask: Option<Version>,
+    },
+    Sv2 {
+        client: sv2::client::Client,
+        events: sv2::client::EventReceiver,
+        tracker: Box<sv2::client::ChannelTracker>,
+        server_flags: sv2::ServerFlags,
+    },
+}
+
+enum SessionEvent {
+    Work(Work),
+    Target(Target),
+    ExtranoncePrefix(Vec<u8>),
+    Reconnect,
+    Shutdown,
+}
+
+impl Session {
+    async fn disconnect(&self) {
+        match self {
+            Self::Stratum { client, .. } => client.disconnect().await,
+            Self::Sv2 { client, .. } => client.disconnect().await,
+        }
+    }
+
+    async fn next_event(&mut self, disable_version_rolling: bool) -> SessionEvent {
+        loop {
+            match self {
+                Self::Stratum {
+                    events,
+                    enonce1,
+                    version_mask,
+                    ..
+                } => match events.recv().await {
+                    Ok(stratum::client::Event::Notify(notify)) => {
+                        return SessionEvent::Work(Work {
+                            job_id: notify.job_id,
+                            prev_blockhash: notify.prevhash.into(),
+                            version: notify.version,
+                            ntime: notify.ntime.into(),
+                            nbits: notify.nbits.into(),
+                            version_mask: *version_mask,
+                            clean_jobs: notify.clean_jobs,
+                            merkle: MerkleSource::Stratum {
+                                coinb1: notify.coinb1,
+                                coinb2: notify.coinb2,
+                                enonce1: enonce1.clone(),
+                                merkle_branches: notify.merkle_branches,
+                            },
+                        });
+                    }
+                    Ok(stratum::client::Event::SetDifficulty(diff)) => {
+                        return SessionEvent::Target(diff.to_target());
+                    }
+                    Ok(stratum::client::Event::Reconnect(_)) => {
+                        info!("Received client.reconnect from server");
+                        return SessionEvent::Reconnect;
+                    }
+                    Ok(stratum::client::Event::Disconnected) => {
+                        info!("Disconnected from stratum server");
+                        return SessionEvent::Reconnect;
+                    }
+                    Err(stratum::client::ClientError::EventsLagged { count }) => {
+                        warn!("Event loop lagged, missed {count} messages");
+                    }
+                    Err(stratum::client::ClientError::EventChannelClosed) => {
+                        info!("Client event channel closed, shutting down");
+                        return SessionEvent::Shutdown;
+                    }
+                    Err(err) => warn!("Unexpected event error: {err}"),
+                },
+                Self::Sv2 {
+                    events,
+                    tracker,
+                    server_flags,
+                    ..
+                } => match events.recv().await {
+                    Some(event) => match tracker.apply(event) {
+                        Some(sv2::client::ChannelUpdate::NewJob(active)) => {
+                            return SessionEvent::Work(Work::from_sv2(
+                                active,
+                                tracker,
+                                *server_flags,
+                                disable_version_rolling,
+                            ));
+                        }
+                        Some(sv2::client::ChannelUpdate::TargetChanged(target)) => {
+                            return SessionEvent::Target(target);
+                        }
+                        Some(sv2::client::ChannelUpdate::ExtranoncePrefixChanged(prefix)) => {
+                            return SessionEvent::ExtranoncePrefix(prefix);
+                        }
+                        Some(sv2::client::ChannelUpdate::Reconnect(reconnect)) => {
+                            info!(
+                                "Received SV2 Reconnect from server ({}:{})",
+                                reconnect.new_host, reconnect.new_port
+                            );
+                            return SessionEvent::Reconnect;
+                        }
+                        Some(sv2::client::ChannelUpdate::Closed(close)) => {
+                            info!(
+                                "SV2 channel {} closed: {}",
+                                close.channel_id, close.reason_code
+                            );
+                            return SessionEvent::Reconnect;
+                        }
+                        Some(sv2::client::ChannelUpdate::Disconnected) => {
+                            info!("Disconnected from SV2 server");
+                            return SessionEvent::Reconnect;
+                        }
+                        None => {}
+                    },
+                    None => {
+                        info!("Disconnected from SV2 server");
+                        return SessionEvent::Reconnect;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn submit_share(
+        &self,
+        job_id: JobId,
+        header: Header,
+        enonce2: Extranonce,
+        version_bits: Option<Version>,
+    ) {
+        match self {
+            Self::Stratum { client, .. } => {
+                match client
+                    .submit(
+                        job_id,
+                        enonce2,
+                        header.time.into(),
+                        header.nonce.into(),
+                        version_bits,
+                    )
+                    .await
+                {
+                    Err(err) => warn!("Failed to submit share for job {job_id}: {err}"),
+                    Ok(_) => info!("Share for job {job_id} submitted successfully"),
+                }
+            }
+            Self::Sv2 {
+                client, tracker, ..
+            } => {
+                let result = client
+                    .submit_shares_extended(sv2::client::SubmitExtended {
+                        channel_id: tracker.channel_id(),
+                        job_id: u64::from(job_id) as u32,
+                        nonce: header.nonce,
+                        ntime: header.time,
+                        version: header.version.to_consensus() as u32,
+                        extranonce: enonce2.as_bytes().to_vec(),
+                    })
+                    .await;
+                match result {
+                    Err(err) => warn!("Failed to submit SV2 share for job {job_id}: {err}"),
+                    Ok(_) => info!("SV2 share for job {job_id} submitted successfully"),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum MerkleSource {
+    Stratum {
+        coinb1: String,
+        coinb2: String,
+        enonce1: Extranonce,
+        merkle_branches: Vec<MerkleNode>,
+    },
+    Sv2 {
+        coinbase_tx_prefix: Vec<u8>,
+        extranonce_prefix: Vec<u8>,
+        coinbase_tx_suffix: Vec<u8>,
+        merkle_path: Vec<sv2::U256>,
+    },
+}
+
+#[derive(Clone)]
+struct Work {
+    job_id: JobId,
+    prev_blockhash: BlockHash,
+    version: Version,
+    ntime: u32,
+    nbits: CompactTarget,
+    version_mask: Option<Version>,
+    clean_jobs: bool,
+    merkle: MerkleSource,
+}
+
+impl Work {
+    fn from_sv2(
+        active: sv2::client::ActiveJob,
+        tracker: &sv2::client::ChannelTracker,
+        server_flags: sv2::ServerFlags,
+        disable_version_rolling: bool,
+    ) -> Self {
+        let rolling_permitted = !disable_version_rolling
+            && !server_flags.contains(sv2::ServerFlags::REQUIRES_FIXED_VERSION)
+            && active.job.version_rolling_allowed;
+        let version_mask =
+            rolling_permitted.then_some(Version::from(sv2::BIP323_VERSION_MASK as i32));
+
+        Self {
+            job_id: JobId::from(u64::from(active.job.job_id)),
+            prev_blockhash: active.prevhash.prev_hash.to_block_hash(),
+            version: Version::from(active.job.version as i32),
+            ntime: active.ntime,
+            nbits: CompactTarget::from_consensus(active.prevhash.nbits),
+            version_mask,
+            clean_jobs: active.clean_jobs,
+            merkle: MerkleSource::Sv2 {
+                coinbase_tx_prefix: active.job.coinbase_tx_prefix,
+                extranonce_prefix: tracker.extranonce_prefix().to_vec(),
+                coinbase_tx_suffix: active.job.coinbase_tx_suffix,
+                merkle_path: active.job.merkle_path,
+            },
+        }
+    }
+
+    fn enonce1(&self) -> Extranonce {
+        match &self.merkle {
+            MerkleSource::Stratum { enonce1, .. } => enonce1.clone(),
+            MerkleSource::Sv2 {
+                extranonce_prefix, ..
+            } => Extranonce::from_bytes(extranonce_prefix),
+        }
+    }
+}
+
+struct FoundShare {
+    job_id: JobId,
+    header: Header,
+    enonce1: Extranonce,
+    enonce2: Extranonce,
+    version_bits: Option<Version>,
+}
 
 enum Action {
     Shutdown,
@@ -6,30 +263,30 @@ enum Action {
 }
 
 pub(crate) struct Controller {
-    client: Client,
+    backend: Backend,
     cpu_cores: usize,
-    enonce1: Extranonce,
+    disable_version_rolling: bool,
     enonce2: Arc<Mutex<Extranonce>>,
     hasher_cancel: Option<CancellationToken>,
     hashers: TaskTracker,
     hasher_handles: Vec<JoinHandle<()>>,
     metrics: Arc<Metrics>,
-    notify_tx: watch::Sender<Option<(Notify, CancellationToken)>>,
-    notify_rx: watch::Receiver<Option<(Notify, CancellationToken)>>,
+    work_tx: watch::Sender<Option<(Work, CancellationToken)>>,
+    work_rx: watch::Receiver<Option<(Work, CancellationToken)>>,
     mode: Mode,
-    pool_difficulty: Arc<Mutex<Difficulty>>,
+    pool_target: Arc<Mutex<Target>>,
     cancel: CancellationToken,
-    share_tx: mpsc::Sender<(JobId, Header, Extranonce, Option<Version>)>,
-    share_rx: mpsc::Receiver<(JobId, Header, Extranonce, Option<Version>)>,
+    share_tx: mpsc::Sender<FoundShare>,
+    share_rx: mpsc::Receiver<FoundShare>,
     shares: Vec<Share>,
     throttle: f64,
+    nominal_hash_rate: f32,
     username: Username,
-    version_mask: Option<Version>,
 }
 
 impl Controller {
     pub(crate) async fn run(
-        client: Client,
+        backend: Backend,
         username: Username,
         cpu_cores: usize,
         throttle: Option<HashRate>,
@@ -38,35 +295,39 @@ impl Controller {
         cancel_token: CancellationToken,
     ) -> Result<Vec<Share>> {
         let (share_tx, share_rx) = mpsc::channel(256);
-        let (notify_tx, notify_rx) = watch::channel(None);
+        let (work_tx, work_rx) = watch::channel(None);
+
+        let nominal_hash_rate = throttle
+            .map(|hash_rate| (hash_rate.as_hps() as f32).clamp(1.0, f32::MAX))
+            .unwrap_or(1.0);
 
         let throttle = throttle
             .map(|hash_rate| hash_rate.as_hps() / cpu_cores as f64)
             .unwrap_or(f64::MAX);
 
         let mut controller = Self {
-            client,
+            backend,
             cpu_cores,
-            enonce1: Extranonce::zeros(0),
+            disable_version_rolling,
             enonce2: Arc::new(Mutex::new(Extranonce::zeros(0))),
             hasher_cancel: None,
             hashers: TaskTracker::new(),
             hasher_handles: Vec::new(),
             metrics: Arc::new(Metrics::new()),
-            notify_rx,
-            notify_tx,
+            work_rx,
+            work_tx,
             mode,
-            pool_difficulty: Arc::new(Mutex::new(Difficulty::default())),
+            pool_target: Arc::new(Mutex::new(Difficulty::default().to_target())),
             cancel: cancel_token.clone(),
             share_rx,
             share_tx,
             shares: Vec::new(),
             throttle,
+            nominal_hash_rate,
             username,
-            version_mask: None,
         };
 
-        let mut events = controller.connect(disable_version_rolling).await?;
+        let mut session = controller.connect().await?;
 
         info!("Controller initialized with {} CPU cores", cpu_cores);
 
@@ -74,14 +335,18 @@ impl Controller {
         controller.maybe_spawn_throbber(&cancel_token);
 
         loop {
-            match controller.event_loop(events, cancel_token.clone()).await? {
+            match controller
+                .event_loop(&mut session, cancel_token.clone())
+                .await?
+            {
                 Action::Shutdown => break,
                 Action::Reconnect => {
                     controller.cancel_hashers();
-                    controller.notify_tx.send_replace(None);
+                    controller.work_tx.send_replace(None);
                     controller.stop_hashers().await;
+                    while controller.share_rx.try_recv().is_ok() {}
                     tokio::select! {
-                        _ = controller.client.disconnect() => {}
+                        _ = session.disconnect() => {}
                         _ = cancel_token.cancelled() => {
                             return Ok(controller.shares);
                         }
@@ -89,12 +354,14 @@ impl Controller {
 
                     let mut backoff = Backoff::new();
 
-                    events = loop {
-                        match controller.connect(disable_version_rolling).await {
-                            Ok(events) => break events,
+                    session = loop {
+                        match controller.connect().await {
+                            Ok(session) => break session,
                             Err(err) => {
                                 warn!("upstream attempt failed: {err}");
-                                controller.client.disconnect().await;
+                                if let Backend::Stratum(client) = &controller.backend {
+                                    client.disconnect().await;
+                                }
                             }
                         }
 
@@ -116,251 +383,312 @@ impl Controller {
 
         controller.cancel.cancel();
         controller.stop_hashers().await;
-        drop(controller.notify_tx);
-        controller.client.disconnect().await;
+        drop(controller.work_tx);
+        session.disconnect().await;
 
         Ok(controller.shares)
     }
 
-    async fn connect(
-        &mut self,
-        disable_version_rolling: bool,
-    ) -> Result<stratum::client::EventReceiver> {
-        let events = self
-            .client
-            .connect()
-            .await
-            .context("failed to connect to stratum server")?;
+    async fn connect(&mut self) -> Result<Session> {
+        match &self.backend {
+            Backend::Stratum(client) => {
+                let events = client
+                    .connect()
+                    .await
+                    .context("failed to connect to stratum server")?;
 
-        self.version_mask = if disable_version_rolling {
-            info!("Version rolling disabled");
-            None
-        } else {
-            match self
-                .client
-                .configure(
-                    vec!["version-rolling".to_string()],
-                    Some(Version::from_str("ffffffff")?),
+                let version_mask = if self.disable_version_rolling {
+                    info!("Version rolling disabled");
+                    None
+                } else {
+                    match client
+                        .configure(
+                            vec!["version-rolling".to_string()],
+                            Some(Version::from_str("ffffffff")?),
+                        )
+                        .await
+                    {
+                        Ok((response, _, _)) if response.version_rolling => {
+                            info!(
+                                "Version rolling enabled: mask={:?}",
+                                response.version_rolling_mask
+                            );
+                            response.version_rolling_mask
+                        }
+                        Ok(_) => {
+                            info!("Server does not support version rolling");
+                            None
+                        }
+                        Err(err) => {
+                            warn!("Failed to configure version rolling: {err}");
+                            None
+                        }
+                    }
+                };
+
+                let (subscribe, _, _) = client
+                    .subscribe()
+                    .await
+                    .context("stratum mining.subscribe failed")?;
+
+                client
+                    .authorize()
+                    .await
+                    .context("stratum mining.authorize failed")?;
+
+                info!(
+                    "Authorized: enonce1={}, enonce2_size={}",
+                    subscribe.enonce1, subscribe.enonce2_size
+                );
+
+                self.enonce2 = Arc::new(Mutex::new(Extranonce::zeros(subscribe.enonce2_size)));
+
+                Ok(Session::Stratum {
+                    client: client.clone(),
+                    events,
+                    enonce1: subscribe.enonce1,
+                    version_mask,
+                })
+            }
+            Backend::Sv2 {
+                endpoint,
+                transport,
+                timeout,
+            } => {
+                let (client, events) = sv2::client::Client::connect_with_cancel(
+                    endpoint.clone(),
+                    *transport,
+                    sv2_setup_config(),
+                    *timeout,
+                    self.cancel.clone(),
                 )
                 .await
-            {
-                Ok((response, _, _)) => {
-                    if response.version_rolling {
-                        info!(
-                            "Version rolling enabled: mask={:?}",
-                            response.version_rolling_mask
-                        );
-                        response.version_rolling_mask
-                    } else {
-                        info!("Server does not support version rolling");
-                        None
-                    }
-                }
-                Err(err) => {
-                    warn!("Failed to configure version rolling: {err}");
-                    None
-                }
+                .context("failed to connect to SV2 server")?;
+
+                let (setup, _, _) = client
+                    .setup_connection(sv2::ClientFlags::empty())
+                    .await
+                    .context("SV2 SetupConnection failed")?;
+
+                let server_flags = sv2::ServerFlags::from_bits_truncate(setup.flags);
+
+                let (channel, _, _) = client
+                    .open_extended_mining_channel(
+                        self.username.as_str().to_string(),
+                        self.nominal_hash_rate,
+                        sv2::U256::MAX,
+                        4,
+                    )
+                    .await
+                    .context("SV2 OpenExtendedMiningChannel failed")?;
+
+                self.handle_set_target(channel.target.to_target());
+                self.enonce2 = Arc::new(Mutex::new(Extranonce::zeros(usize::from(
+                    channel.extranonce_size,
+                ))));
+
+                info!(
+                    "Opened SV2 extended channel {}: enonce_prefix={}, enonce_size={}",
+                    channel.channel_id,
+                    Extranonce::from_bytes(&channel.extranonce_prefix),
+                    channel.extranonce_size
+                );
+
+                Ok(Session::Sv2 {
+                    client,
+                    events,
+                    tracker: Box::new(sv2::client::ChannelTracker::new(&channel)),
+                    server_flags,
+                })
             }
-        };
-
-        let (subscribe, _, _) = self
-            .client
-            .subscribe()
-            .await
-            .context("stratum mining.subscribe failed")?;
-
-        self.client
-            .authorize()
-            .await
-            .context("stratum mining.authorize failed")?;
-
-        info!(
-            "Authorized: enonce1={}, enonce2_size={}",
-            subscribe.enonce1, subscribe.enonce2_size
-        );
-
-        self.enonce1 = subscribe.enonce1;
-        self.enonce2 = Arc::new(Mutex::new(Extranonce::zeros(subscribe.enonce2_size)));
-
-        Ok(events)
+        }
     }
 
     async fn event_loop(
         &mut self,
-        mut events: stratum::client::EventReceiver,
+        session: &mut Session,
         cancel_token: CancellationToken,
     ) -> Result<Action> {
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
-                    info!("Shutting down stratum client and hasher");
+                    info!("Shutting down miner client and hasher");
                     return Ok(Action::Shutdown);
-                },
-                event = events.recv() => {
-                    match event {
-                        Ok(stratum::client::Event::Notify(notify)) => {
-                            self.handle_notify(notify).await?;
-                        }
-                        Ok(stratum::client::Event::SetDifficulty(difficulty)) => {
-                            self.handle_set_difficulty(difficulty);
-                        }
-                        Ok(stratum::client::Event::Reconnect(_)) => {
-                            info!("Received client.reconnect from server");
-                            self.cancel_hashers();
-                            return Ok(Action::Reconnect);
-                        }
-                        Ok(stratum::client::Event::Disconnected) => {
-                            info!("Disconnected from stratum server");
-                            self.cancel_hashers();
-                            return Ok(Action::Reconnect);
-                        }
-                        Err(stratum::client::ClientError::EventsLagged { count }) => {
-                            warn!("Event loop lagged, missed {count} messages");
-                        }
-                        Err(stratum::client::ClientError::EventChannelClosed) => {
-                            info!("Client event channel closed, shutting down");
-                            return Ok(Action::Shutdown);
-                        }
-                        Err(e) => {
-                            warn!("Unexpected event error: {e}");
-                        }
+                }
+                event = session.next_event(self.disable_version_rolling) => match event {
+                    SessionEvent::Work(work) => self.publish_work(work),
+                    SessionEvent::Target(target) => self.handle_set_target(target),
+                    SessionEvent::ExtranoncePrefix(prefix) => self.update_active_sv2_prefix(prefix),
+                    SessionEvent::Reconnect => {
+                        self.cancel_hashers();
+                        return Ok(Action::Reconnect);
                     }
+                    SessionEvent::Shutdown => return Ok(Action::Shutdown),
                 },
-                maybe = self.share_rx.recv() => match maybe {
-                    Some((job_id, header, enonce2, version_bits)) => {
-                        info!(
-                            "Valid share found with difficulty={} version_bits={:?}",
-                            Difficulty::from(header.block_hash()),
-                            version_bits
-                        );
-
-                        let share = Share {
-                            enonce1: self.enonce1.clone(),
-                            enonce2: enonce2.clone(),
-                            job_id,
-                            nonce: header.nonce.into(),
-                            ntime: header.time.into(),
-                            username: self.username.clone(),
-                            version_bits,
-                        };
-
-                        self.shares.push(share);
-
-                        match self.client.submit(job_id, enonce2, header.time.into(), header.nonce.into(), version_bits).await {
-                            Err(err) => warn!("Failed to submit share for job {job_id}: {err}"),
-                            Ok(_) => info!("Share for job {job_id} submitted successfully"),
-                        }
-
-                        match self.mode {
-                            Mode::ShareFound => {
-                                info!("Share found, exiting");
-                                return Ok(Action::Shutdown);
-                            },
-                            Mode::BlockFound => {
-                                if header.validate_pow(header.bits.into()).is_ok() {
-                                    info!("Block found, exiting");
-                                    return Ok(Action::Shutdown);
-                                }
-                            }
-                            Mode::Continuous => continue,
-                        }
-                    }
-                    None => {
-                        info!("Share channel closed");
-                        return Ok(Action::Shutdown);
+                maybe = self.share_rx.recv() => {
+                    if let Some(action) = self.handle_found_share(maybe, session).await {
+                        return Ok(action);
                     }
                 }
             }
         }
     }
 
+    async fn handle_found_share(
+        &mut self,
+        maybe: Option<FoundShare>,
+        session: &Session,
+    ) -> Option<Action> {
+        let Some(found) = maybe else {
+            info!("Share channel closed");
+            return Some(Action::Shutdown);
+        };
+
+        info!(
+            "Valid share found with difficulty={} version_bits={:?}",
+            Difficulty::from(found.header.block_hash()),
+            found.version_bits
+        );
+
+        self.shares.push(Share {
+            enonce1: found.enonce1,
+            enonce2: found.enonce2.clone(),
+            job_id: found.job_id,
+            nonce: found.header.nonce.into(),
+            ntime: found.header.time.into(),
+            username: self.username.clone(),
+            version_bits: found.version_bits,
+        });
+
+        session
+            .submit_share(
+                found.job_id,
+                found.header,
+                found.enonce2,
+                found.version_bits,
+            )
+            .await;
+
+        match self.mode {
+            Mode::ShareFound => {
+                info!("Share found, exiting");
+                Some(Action::Shutdown)
+            }
+            Mode::BlockFound => {
+                if found.header.validate_pow(found.header.bits.into()).is_ok() {
+                    info!("Block found, exiting");
+                    Some(Action::Shutdown)
+                } else {
+                    None
+                }
+            }
+            Mode::Continuous => None,
+        }
+    }
+
     fn spawn_hashers(&mut self) {
         for core_id in 0..self.cpu_cores {
-            let mut notify_rx = self.notify_rx.clone();
+            let mut work_rx = self.work_rx.clone();
             let share_tx = self.share_tx.clone();
-            let enonce1 = self.enonce1.clone();
             let enonce2 = self.enonce2.clone();
-            let pool_difficulty = self.pool_difficulty.clone();
+            let pool_target = self.pool_target.clone();
             let metrics = self.metrics.clone();
             let throttle = self.throttle;
-            let version_mask = self.version_mask;
 
-            info!("Starting hasher for core {core_id}",);
+            info!("Starting hasher for core {core_id}");
             let handle = self.hashers.spawn(async move {
                 loop {
-                    if notify_rx.changed().await.is_err() {
+                    if work_rx.changed().await.is_err() {
                         break;
                     }
 
-                    let Some((notify, cancel)) = notify_rx.borrow().clone() else {
+                    let Some((work, cancel)) = work_rx.borrow().clone() else {
                         continue;
                     };
+
+                    let enonce1 = work.enonce1();
 
                     loop {
                         if cancel.is_cancelled() {
                             break;
                         }
 
-                        let enonce2 = {
-                            let mut guard = enonce2.lock();
-                            let enonce2 = guard.clone();
-                            guard.increment_wrapping();
-                            enonce2
+                        let enonce2 = next_enonce2(&enonce2);
+                        let merkle_root = match &work.merkle {
+                            MerkleSource::Stratum {
+                                coinb1,
+                                coinb2,
+                                enonce1,
+                                merkle_branches,
+                            } => match stratum::merkle_root(
+                                coinb1,
+                                coinb2,
+                                enonce1,
+                                &enonce2,
+                                merkle_branches,
+                            ) {
+                                Ok(root) => TxMerkleNode::from(root),
+                                Err(err) => {
+                                    warn!("Skipping job {}: {err}", work.job_id);
+                                    break;
+                                }
+                            },
+                            MerkleSource::Sv2 {
+                                coinbase_tx_prefix,
+                                extranonce_prefix,
+                                coinbase_tx_suffix,
+                                merkle_path,
+                            } => sv2::merkle_root(
+                                coinbase_tx_prefix,
+                                extranonce_prefix,
+                                enonce2.as_bytes(),
+                                coinbase_tx_suffix,
+                                merkle_path,
+                            )
+                            .to_merkle_node(),
                         };
-
-                        let merkle_root = match stratum::merkle_root(
-                            &notify.coinb1,
-                            &notify.coinb2,
-                            &enonce1,
-                            &enonce2,
-                            &notify.merkle_branches,
-                        ) {
-                            Ok(merkle_root) => merkle_root,
-                            Err(err) => {
-                                warn!("Skipping job {}: {err}", notify.job_id);
-                                break;
-                            }
-                        };
-
-                        let header = Header {
-                            version: notify.version.into(),
-                            prev_blockhash: notify.prevhash.clone().into(),
-                            merkle_root: merkle_root.into(),
-                            time: notify.ntime.into(),
-                            bits: notify.nbits.into(),
-                            nonce: 0,
-                        };
-
-                        let pool_target = { pool_difficulty.lock().to_target() };
 
                         let mut hasher = Hasher {
-                            version: notify.version,
-                            header,
-                            pool_target,
-                            enonce2: enonce2.clone(),
-                            job_id: notify.job_id,
-                            version_mask,
+                            version: work.version,
+                            header: Header {
+                                version: work.version.into(),
+                                prev_blockhash: work.prev_blockhash,
+                                merkle_root,
+                                time: work.ntime,
+                                bits: work.nbits,
+                                nonce: 0,
+                            },
+                            pool_target: *pool_target.lock(),
+                            enonce2,
+                            job_id: work.job_id,
+                            version_mask: work.version_mask,
                         };
 
                         let cancel_clone = cancel.clone();
                         let metrics_clone = metrics.clone();
 
-                        let result = task::spawn_blocking(move || {
+                        match task::spawn_blocking(move || {
                             hasher.hash(cancel_clone, metrics_clone, throttle)
                         })
-                        .await;
-
-                        match result {
-                            Ok(Ok(share)) => {
-                                let _ = share_tx.send(share).await;
+                        .await
+                        {
+                            Ok(Ok((job_id, header, enonce2, version_bits))) => {
+                                let _ = share_tx
+                                    .send(FoundShare {
+                                        job_id,
+                                        header,
+                                        enonce1: enonce1.clone(),
+                                        enonce2,
+                                        version_bits,
+                                    })
+                                    .await;
                             }
                             Ok(Err(err)) => {
                                 warn!("Hasher failed on core {core_id}: {err}");
                                 if cancel.is_cancelled() {
                                     break;
                                 }
-                                continue;
                             }
                             Err(_) => break,
                         }
@@ -371,10 +699,39 @@ impl Controller {
         }
     }
 
-    async fn handle_notify(&mut self, notify: Notify) -> Result {
-        info!("New job: job_id={}", notify.job_id,);
+    fn update_active_sv2_prefix(&mut self, new_prefix: Vec<u8>) {
+        let updated = self
+            .work_rx
+            .borrow()
+            .as_ref()
+            .and_then(|(work, _)| match &work.merkle {
+                MerkleSource::Sv2 {
+                    coinbase_tx_prefix,
+                    coinbase_tx_suffix,
+                    merkle_path,
+                    ..
+                } => Some(Work {
+                    clean_jobs: true,
+                    merkle: MerkleSource::Sv2 {
+                        coinbase_tx_prefix: coinbase_tx_prefix.clone(),
+                        extranonce_prefix: new_prefix.clone(),
+                        coinbase_tx_suffix: coinbase_tx_suffix.clone(),
+                        merkle_path: merkle_path.clone(),
+                    },
+                    ..work.clone()
+                }),
+                _ => None,
+            });
 
-        let cancel = if notify.clean_jobs {
+        if let Some(work) = updated {
+            self.publish_work(work);
+        }
+    }
+
+    fn publish_work(&mut self, work: Work) {
+        info!("New job: job_id={}", work.job_id);
+
+        let cancel = if work.clean_jobs {
             self.cancel_hashers()
         } else {
             self.hasher_cancel
@@ -382,17 +739,13 @@ impl Controller {
                 .unwrap_or_else(|| self.cancel_hashers())
         };
 
-        self.notify_tx.send_replace(Some((notify, cancel)));
-        Ok(())
+        self.work_tx.send_replace(Some((work, cancel)));
     }
 
-    fn handle_set_difficulty(&mut self, difficulty: Difficulty) {
-        *self.pool_difficulty.lock() = difficulty;
-        info!("Updated pool difficulty: {difficulty}");
-        info!(
-            "Updated pool target:\t{}",
-            target_as_block_hash(difficulty.to_target())
-        );
+    fn handle_set_target(&mut self, target: Target) {
+        *self.pool_target.lock() = target;
+        info!("Updated pool difficulty: {}", Difficulty::from(target));
+        info!("Updated pool target:\t{}", target_as_block_hash(target));
     }
 
     fn maybe_spawn_throbber(&mut self, cancel_token: &CancellationToken) {
@@ -427,4 +780,11 @@ impl Controller {
         self.hasher_cancel = Some(cancel.clone());
         cancel
     }
+}
+
+fn next_enonce2(enonce2: &Mutex<Extranonce>) -> Extranonce {
+    let mut guard = enonce2.lock();
+    let current = guard.clone();
+    guard.increment_wrapping();
+    current
 }

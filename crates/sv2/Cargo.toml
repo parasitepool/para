@@ -13,6 +13,16 @@ rust-version.workspace = true
 [features]
 default = ["tokio"]
 tokio = ["dep:tokio", "dep:tokio-util", "dep:bytes"]
+client = [
+  "tokio",
+  "dep:futures",
+  "dep:tracing",
+  "tokio/net",
+  "tokio/time",
+  "tokio/rt",
+  "tokio/sync",
+  "tokio/macros",
+]
 
 [dependencies]
 bitcoin.workspace = true
@@ -20,10 +30,12 @@ bitflags = "2"
 bytes = { version = "1", optional = true }
 chacha20poly1305 = { version = "0.10", default-features = false }
 derive_more = { workspace = true, features = ["from"] }
+futures = { workspace = true, optional = true }
 rand.workspace = true
 snafu.workspace = true
 tokio = { workspace = true, features = ["io-util"], optional = true }
 tokio-util = { workspace = true, features = ["codec"], optional = true }
+tracing = { workspace = true, optional = true }
 zeroize = "1"
 
 [dev-dependencies]

@@ -12,13 +12,19 @@ pub(crate) struct Ping {
     username: Option<Username>,
     #[arg(long, help = "Stratum <PASSWORD>.")]
     password: Option<String>,
+    #[arg(long, help = "SV2 server <AUTHORITY_PUBKEY> (enables Stratum V2).")]
+    authority_pubkey: Option<AuthorityPublicKey>,
 }
 
 impl Ping {
     pub(crate) async fn run(&self, cancel_token: CancellationToken) -> Result {
         let endpoint = ensure_port(&self.stratum_endpoint);
 
-        let ping_type = PingType::new(self.username.clone(), self.password.as_deref());
+        let ping_type = PingType::new(
+            self.username.clone(),
+            self.password.as_deref(),
+            self.authority_pubkey.is_some(),
+        );
 
         println!("{} {}", ping_type, endpoint);
 
@@ -75,8 +81,12 @@ impl Ping {
     }
 
     async fn ping_once(&self, endpoint: &str, ping_type: &PingType) -> Result<(Duration, usize)> {
+        if let Some(authority) = self.authority_pubkey {
+            return self.ping_once_sv2(endpoint, authority, ping_type).await;
+        }
+
         match ping_type {
-            PingType::Subscribe => {
+            PingType::Handshake { .. } => {
                 let client = stratum::client::Client::new(
                     endpoint.to_string(),
                     "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.ping"
@@ -134,11 +144,82 @@ impl Ping {
             }
         }
     }
+
+    async fn ping_once_sv2(
+        &self,
+        endpoint: &str,
+        authority: AuthorityPublicKey,
+        ping_type: &PingType,
+    ) -> Result<(Duration, usize)> {
+        let timeout = Duration::from_secs(self.timeout);
+        let (client, mut events) = sv2::client::Client::connect(
+            endpoint.to_string(),
+            sv2::client::Transport::Noise(authority),
+            sv2_setup_config(),
+            timeout,
+        )
+        .await?;
+
+        let (_, setup_duration, setup_size) =
+            client.setup_connection(sv2::ClientFlags::empty()).await?;
+
+        match ping_type {
+            PingType::Handshake { .. } => {
+                drop(events);
+                client.disconnect().await;
+                Ok((setup_duration, setup_size))
+            }
+            PingType::Authorized { username, .. } => {
+                let (channel, duration, size) = client
+                    .open_extended_mining_channel(
+                        username.as_str().to_string(),
+                        1.0,
+                        sv2::U256::MAX,
+                        4,
+                    )
+                    .await?;
+
+                let mut tracker = sv2::client::ChannelTracker::new(&channel);
+                let instant = Instant::now();
+
+                tokio::time::timeout(timeout, async {
+                    while let Some(event) = events.recv().await {
+                        match tracker.apply(event) {
+                            Some(sv2::client::ChannelUpdate::NewJob(_)) => return Ok(()),
+                            Some(sv2::client::ChannelUpdate::Closed(close)) => {
+                                bail!("Channel closed before job: {}", close.reason_code);
+                            }
+                            Some(sv2::client::ChannelUpdate::Reconnect(reconnect)) => {
+                                bail!(
+                                    "Server requested reconnect before job ({}:{})",
+                                    reconnect.new_host,
+                                    reconnect.new_port
+                                );
+                            }
+                            Some(sv2::client::ChannelUpdate::Disconnected) => {
+                                bail!("Disconnected before job");
+                            }
+                            _ => {}
+                        }
+                    }
+                    bail!("Disconnected before job")
+                })
+                .await
+                .map_err(|_| anyhow!("Timed out waiting for SV2 job"))??;
+
+                let duration = duration + instant.elapsed();
+                client.disconnect().await;
+                Ok((duration, size))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 enum PingType {
-    Subscribe,
+    Handshake {
+        sv2: bool,
+    },
     Authorized {
         username: Username,
         password: String,
@@ -146,13 +227,13 @@ enum PingType {
 }
 
 impl PingType {
-    fn new(username: Option<Username>, password: Option<&str>) -> Self {
+    fn new(username: Option<Username>, password: Option<&str>, sv2: bool) -> Self {
         match username {
-            Some(user) => Self::Authorized {
-                username: user,
+            Some(username) => Self::Authorized {
+                username,
                 password: password.unwrap_or("x").to_string(),
             },
-            None => Self::Subscribe,
+            None => Self::Handshake { sv2 },
         }
     }
 }
@@ -160,7 +241,8 @@ impl PingType {
 impl fmt::Display for PingType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PingType::Subscribe => write!(f, "SUBSCRIBE PING"),
+            PingType::Handshake { sv2: false } => write!(f, "SUBSCRIBE PING"),
+            PingType::Handshake { sv2: true } => write!(f, "SETUP PING"),
             PingType::Authorized { .. } => write!(f, "AUTHORIZED PING"),
         }
     }

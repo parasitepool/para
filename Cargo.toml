@@ -82,6 +82,7 @@ serde_with.workspace = true
 snafu.workspace = true
 sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio"] }
 stratum = { path = "crates/stratum", version = "0.0.8", features = ["client"] }
+sv2 = { path = "crates/sv2", version = "0.0.1", features = ["client"] }
 sysinfo = "0.40.1"
 tempfile = "3.23.0"
 tokio-util = { workspace = true, features = ["rt"] }

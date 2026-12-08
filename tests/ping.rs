@@ -79,3 +79,49 @@ async fn ping_ckpool() {
         Some(0)
     );
 }
+
+#[tokio::test]
+#[timeout(300000)]
+#[ignore]
+#[serial(heavy)]
+async fn ping_ckpool_sv2() {
+    let bitcoind = bitcoind();
+    let ckpool = TestCkpool::spawn(&bitcoind).await;
+
+    let sv2_endpoint = ckpool.sv2_endpoint();
+    let authority_pubkey = ckpool.sv2_authority_pubkey();
+    let username = signet_username();
+
+    assert_eq!(
+        CommandBuilder::new(format!(
+            "ping --count 1 --timeout 5 --authority-pubkey {authority_pubkey} {sv2_endpoint}"
+        ))
+        .spawn()
+        .wait()
+        .unwrap()
+        .code(),
+        Some(0)
+    );
+
+    assert_eq!(
+        CommandBuilder::new(format!(
+            "ping --count 1 --timeout 5 --authority-pubkey {authority_pubkey} --username {username} {sv2_endpoint}"
+        ))
+        .spawn()
+        .wait()
+        .unwrap()
+        .code(),
+        Some(0)
+    );
+
+    assert_eq!(
+        CommandBuilder::new(format!(
+            "ping --count 3 --timeout 5 --authority-pubkey {authority_pubkey} {sv2_endpoint}"
+        ))
+        .spawn()
+        .wait()
+        .unwrap()
+        .code(),
+        Some(0)
+    );
+}

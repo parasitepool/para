@@ -112,6 +112,7 @@ use {
         Version, format_si, format_si_ceil, format_si_spaced, merkle_root, parse_si,
     },
     subcommand::server::account::Account,
+    sv2::AuthorityPublicKey,
     sysinfo::{Disks, System},
     throbber::{StatusLine, spawn_throbber},
     tokio::{
@@ -215,6 +216,15 @@ fn ensure_port(stratum_endpoint: &str) -> String {
         stratum_endpoint.to_string()
     } else {
         format!("{stratum_endpoint}:42069")
+    }
+}
+
+fn sv2_setup_config() -> sv2::client::SetupConfig {
+    sv2::client::SetupConfig {
+        vendor: "para".into(),
+        hardware_version: String::new(),
+        firmware: env!("CARGO_PKG_VERSION").into(),
+        device_id: String::new(),
     }
 }
 

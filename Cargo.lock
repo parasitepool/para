@@ -2895,6 +2895,7 @@ dependencies = [
  "snafu 0.8.9",
  "sqlx",
  "stratum",
+ "sv2",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -4365,6 +4366,7 @@ dependencies = [
  "snafu 0.8.9",
  "tokio",
  "tokio-util",
+ "tracing",
  "zeroize",
 ]
 

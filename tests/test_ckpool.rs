@@ -25,6 +25,7 @@ pub(crate) struct TestCkpool {
     ckpool_handle: Child,
     ckpool_port: u16,
     sv2_port: u16,
+    sv2_authority_pubkey: sv2::AuthorityPublicKey,
     _tempdir: Arc<TempDir>,
     _pg_db: PgTempDB,
 }
@@ -150,10 +151,22 @@ impl TestCkpool {
             "ckpool never initialized SV2 Noise server keys; log tail:\n{tail}"
         );
 
+        let sv2_authority_pubkey = log
+            .lines()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("stratum2+tcp://<host>:<port>/")?;
+                let key = rest.split(')').next()?;
+                key.parse::<sv2::AuthorityPublicKey>().ok()
+            })
+            .unwrap_or_else(|| {
+                panic!("failed to parse SV2 authority pubkey from ckpool log; log tail:\n{tail}")
+            });
+
         Self {
             ckpool_handle,
             ckpool_port,
             sv2_port,
+            sv2_authority_pubkey,
             _tempdir: tempdir,
             _pg_db: pg_db,
         }
@@ -167,9 +180,12 @@ impl TestCkpool {
         self._pg_db.connection_uri()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn sv2_endpoint(&self) -> String {
         format!("127.0.0.1:{}", self.sv2_port)
+    }
+
+    pub(crate) fn sv2_authority_pubkey(&self) -> sv2::AuthorityPublicKey {
+        self.sv2_authority_pubkey
     }
 }
 
