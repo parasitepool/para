@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 
-sudo -u postgres psql -d ckpool -c "DROP TABLE IF EXISTS public.shares;"
-echo "Table Dropped: shares"
-sudo -u postgres psql -c "DROP DATABASE IF EXISTS ckpool;"
-echo "DB Dropped: ckpool"
+set -euo pipefail
 
-PG_HBA_PATH=$(sudo -u postgres psql -t -c "SHOW hba_file;" | xargs)
-sudo cp ${PG_HBA_PATH}.bak $PG_HBA_PATH
-echo "Backup restored: ${PG_HBA_PATH}.bak"
+script=${BASH_SOURCE[0]}
+[ -e "$script" ] || script=$(command -v -- "$script")
+cd "$(dirname -- "$(readlink -f -- "$script")")/.."
 
-sudo -u postgres psql -c "DROP USER satoshi;"
-echo "User Dropped: satoshi CASCADE;"
+echo "Resetting database ckpool (ckpool + para schema)"
 
-sudo systemctl stop postgresql
-echo "Postgres Stopped: restart with 'just psql'"
+sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
+  -c "DROP DATABASE IF EXISTS ckpool WITH (FORCE);"
+
+rm -f current_id.txt copr/state/server/current_id.txt
+
+exec ./bin/postgres-init

@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
-use pgtemp::{PgTempDB, PgTempDBBuilder};
+use pgtemp::PgTempDB;
 use reqwest::header;
 
 pub(crate) struct TestServer {
@@ -79,27 +79,7 @@ impl TestServer {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn spawn_with_db_args(args: impl ToArgs) -> Self {
-        let psql_binpath = match Command::new("pg_config").arg("--bindir").output() {
-            Ok(output) if output.status.success() => String::from_utf8(output.stdout)
-                .ok()
-                .map(|s| PathBuf::from(s.trim())),
-            _ => None,
-        };
-        let pg_db = PgTempDB::from_builder(PgTempDBBuilder {
-            initdb_args: Default::default(),
-            temp_dir_prefix: None,
-            db_user: None,
-            password: None,
-            port: None,
-            dbname: None,
-            persist_data_dir: false,
-            dump_path: None,
-            load_path: None,
-            server_configs: Default::default(),
-            bin_path: psql_binpath,
-        });
-
-        Self::spawn_with_db_override(args, pg_db).await
+        Self::spawn_with_db_override(args, pg_temp_db()).await
     }
 
     #[cfg(target_os = "linux")]

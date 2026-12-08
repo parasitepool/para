@@ -3,7 +3,7 @@
 set -euxo pipefail
 
 # Install PostgreSQL if not installed
-if ! dpkg -l | grep -q postgresql; then
+if ! dpkg -s postgresql >/dev/null 2>&1; then
   sudo apt-get install -y postgresql postgresql-contrib
 fi
 
@@ -16,6 +16,8 @@ fi
 if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='satoshi'" | grep -q 1; then
   sudo -u postgres psql -c "CREATE USER satoshi WITH PASSWORD 'nakamoto' SUPERUSER;"
 fi
+
+sudo -u postgres psql -c "ALTER ROLE satoshi WITH LOGIN PASSWORD 'nakamoto';"
 
 if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='ckpool'" | grep -q 1; then
   sudo -u postgres psql -c "CREATE DATABASE ckpool OWNER satoshi;"
@@ -507,5 +509,6 @@ echo "PostgreSQL is running"
 echo "Database: ckpool"
 echo "User: satoshi (NOSUPERUSER; owns the ckpool schema)"
 echo "Password: nakamoto"
-echo "Table: shares with columns (id, data, created_at)"
+echo "Tables: shares, remote_shares, users, blocks, round_participation_history, accounts, account_metadata, node_tokens, payouts"
+echo "Matview: round_participation_current"
 echo "Connection string: dbname=ckpool user=satoshi password=nakamoto host=localhost"

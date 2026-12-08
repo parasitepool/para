@@ -1,27 +1,5 @@
 use super::*;
 
-fn setup_pg_db() -> PgTempDB {
-    let psql_binpath = match Command::new("pg_config").arg("--bindir").output() {
-        Ok(output) if output.status.success() => String::from_utf8(output.stdout)
-            .ok()
-            .map(|s| PathBuf::from(s.trim())),
-        _ => None,
-    };
-    PgTempDB::from_builder(PgTempDBBuilder {
-        initdb_args: Default::default(),
-        temp_dir_prefix: None,
-        db_user: None,
-        password: None,
-        port: None,
-        dbname: None,
-        persist_data_dir: false,
-        dump_path: None,
-        load_path: None,
-        server_configs: Default::default(),
-        bin_path: psql_binpath,
-    })
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_file_sink_json() {
@@ -137,7 +115,7 @@ async fn test_database_sink() {
     use sqlx::PgPool;
 
     let bitcoind = bitcoind();
-    let pg_db = setup_pg_db();
+    let pg_db = pg_temp_db();
     let database_url = pg_db.connection_uri();
     setup_test_schema(database_url.clone()).await.unwrap();
 
@@ -190,7 +168,7 @@ async fn test_multi_sink() {
     use sqlx::PgPool;
 
     let bitcoind = bitcoind();
-    let pg_db = setup_pg_db();
+    let pg_db = pg_temp_db();
     let database_url = pg_db.connection_uri();
     setup_test_schema(database_url.clone()).await.unwrap();
 
@@ -254,7 +232,7 @@ async fn test_block_found_event() {
     use sqlx::PgPool;
 
     let bitcoind = bitcoind();
-    let pg_db = setup_pg_db();
+    let pg_db = pg_temp_db();
     let database_url = pg_db.connection_uri();
     setup_test_schema(database_url.clone()).await.unwrap();
 

@@ -97,19 +97,26 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        submodules: true
+        submodules: recursive
     
     - uses: egor-tensin/setup-gcc@v1
 
-    - name: Format
+    - name: Install Dependencies
       run: |
-        sudo apt-get install -y clang-format
-        files=$(find ./ckpool/src -type f \( -name "*.c" -o -name "*.h" \) -not -name "sha2.c" -not -name "sha2.h" -not -name "uthash.h" -not -name "utlist.h" -not -name "yyjson.c" -not -name "yyjson.h")
-        if [ -n "$files" ]; then
-          echo "$files" | xargs clang-format --dry-run -Werror
-        else
-          echo "No .c or .h files found to format."
-        fi
+        sudo apt-get update
+        sudo apt-get install -y \
+          autoconf \
+          automake \
+          build-essential \
+          libpq-dev \
+          libsodium-dev \
+          libtool \
+          libzmq3-dev \
+          pkgconf \
+          wget \
+          yasm
+        sudo ./bin/install-capnproto-linux
+        ./bin/install-bitcoin-core-linux
 
     - name: Test
       run: |

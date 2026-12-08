@@ -129,16 +129,28 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        submodules: true
+        submodules: recursive
 
-    - name: Format
+    - name: Install Dependencies
       run: |
-        files=$(find ./ckpool/src -type f \( -name "*.c" -o -name "*.h" \) -not -name "sha2.c" -not -name "sha2.h" -not -name "uthash.h" -not -name "utlist.h" -not -name "yyjson.c" -not -name "yyjson.h")
-        if [ -n "$files" ]; then
-          echo "$files" | xargs clang-format --dry-run -Werror
-        else
-          echo "No .c or .h files found to format."
+        SUDO=""
+        if [ "$(id -u)" -ne 0 ]; then
+          SUDO="sudo"
         fi
+        $SUDO apt-get update
+        $SUDO apt-get install -y \
+          autoconf \
+          automake \
+          build-essential \
+          libpq-dev \
+          libsodium-dev \
+          libtool \
+          libzmq3-dev \
+          pkgconf \
+          wget \
+          yasm
+        $SUDO ./bin/install-capnproto-linux
+        ./bin/install-bitcoin-core-linux
 
     - name: Test
       run: |

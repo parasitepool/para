@@ -1,12 +1,16 @@
-use {super::*, para::subcommand::probe::Output};
+use {
+    super::*,
+    bitcoin::Amount,
+    para::{COIN_VALUE, subcommand::probe::Output},
+};
 
-#[test]
+#[tokio::test]
 #[timeout(300000)]
 #[ignore]
 #[serial(heavy)]
-fn probe_with_ckpool() {
+async fn probe_with_ckpool() {
     let bitcoind = bitcoind();
-    let ckpool = TestCkpool::spawn(&bitcoind);
+    let ckpool = TestCkpool::spawn(&bitcoind).await;
 
     let stratum_endpoint = ckpool.stratum_endpoint();
 
@@ -65,7 +69,10 @@ fn probe_with_ckpool() {
 
     let coinbase = output.coinbase.unwrap();
     assert!(coinbase.size_bytes > 0);
-    assert!(!coinbase.outputs.is_empty());
+    assert!(coinbase.outputs.len() >= 2);
+    assert_eq!(coinbase.outputs[0].value, Amount::from_sat(COIN_VALUE));
+    assert_eq!(coinbase.outputs[0].address.as_deref(), Some(SIGNET_ADDRESS));
+    assert_eq!(coinbase.outputs[1].address.as_deref(), Some(POOL_ADDRESS));
 
     assert_eq!(stdout.status.code(), Some(0));
 }

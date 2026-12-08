@@ -15,13 +15,13 @@ fn ping_pool() {
     assert_eq!(exit_status.code(), Some(0));
 }
 
-#[test]
+#[tokio::test]
 #[timeout(300000)]
 #[ignore]
 #[serial(heavy)]
-fn ping_ckpool() {
+async fn ping_ckpool() {
     let bitcoind = bitcoind();
-    let ckpool = TestCkpool::spawn(&bitcoind);
+    let ckpool = TestCkpool::spawn(&bitcoind).await;
 
     let stratum_endpoint = ckpool.stratum_endpoint();
 

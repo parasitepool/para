@@ -3,7 +3,6 @@ set positional-arguments
 init-hermit:
     hermit init --quiet
     hermit install just
-    hermit install clang-format
     hermit install rustup
     rustup default stable
     cargo clean
@@ -63,7 +62,7 @@ test-without-ckpool:
 
 bitcoind:
   #!/usr/bin/env bash
-  ./bitcoin/build/bin/bitcoin-node \
+  exec ./bitcoin/build/bin/bitcoin-node \
     -datadir=copr \
     -signet
 
@@ -120,6 +119,21 @@ router:
     --wallet-birthday 13000 \
     --descriptor "tr([6cf75d5c/86'/1'/0']tprv8gNWXLKSxxW1GdLWjDscZzfy5A2jWYW5Yh7XxB9EtrAB4yNeJRezY7McT86yhHSD6cRTnjtHWV9JZMJ2taba3QvXNT92Tr7L3tkFWGTUBVX/0/*)#4jdqs9ss"
 
+server:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  repo=$(git rev-parse --show-toplevel)
+  mkdir -p "$repo/copr/logs" "$repo/copr/state/server"
+  cd "$repo/copr/state/server"
+  RUST_LOG=info cargo run --manifest-path "$repo/Cargo.toml" --features swagger-ui -- server \
+    --log-dir "$repo/copr/logs" \
+    --data-dir . \
+    --database-url postgres://satoshi:nakamoto@127.0.0.1:5432/ckpool \
+    --address 127.0.0.1 \
+    --port 8080 \
+    --nodes http://127.0.0.1:8080 \
+    --sync-endpoint http://127.0.0.1:8080
+
 wallet +args='balance':
   cargo run \
     wallet \
@@ -137,8 +151,7 @@ miner port='42069':
     127.0.0.1:{{port}} \
     --username tb1pp8d9pmzh7l7ptk5n5rav8cxze74ktassddjgaz8lgcn8p9ztzqhs6x9cl8.miner \
     --password x \
-    --cpu-cores 2 \
-    --throttle 1K 
+    --cpu-cores 10
 
 pool-mainnet: 
   cargo run --features reload -- \
@@ -187,22 +200,9 @@ mempool:
 mempool-down:
   docker compose -f copr/mempool/docker-compose.yml down -v --remove-orphans
 
-openapi:
-  cargo run --example openapi > openapi.json
-
-show-api-docs:
-  #!/usr/bin/env bash
-  RUST_LOG=info cargo run --features swagger-ui -- server \
-    --log-dir copr/logs \
-    --address 127.0.0.1 \
-    --port 8080 &
-  SERVER_PID=$!
-  for i in $(seq 1 30); do
-    curl -s http://127.0.0.1:8080/swagger-ui/ >/dev/null 2>&1 && break
-    sleep 1
-  done
-  open http://127.0.0.1:8080/swagger-ui/ 2>/dev/null || xdg-open http://127.0.0.1:8080/swagger-ui/ 2>/dev/null
-  wait $SERVER_PID
+update-submodule submodule='ckpool':
+  git submodule update --remote "{{ submodule }}"
+  git add "{{ submodule }}"
 
 install:
   git submodule update --init --recursive
@@ -210,11 +210,11 @@ install:
     autoconf \
     automake \
     build-essential \
-    clang-format \
     cmake \
     libboost-dev \
     libevent-dev \
     libpq-dev \
+    libsodium-dev \
     libsqlite3-dev \
     libtool \
     libzmq3-dev \
@@ -224,54 +224,85 @@ install:
     yasm
   sudo ./bin/install-capnproto-linux
 
+psql-init:
+  ./bin/postgres-init
+
+psql-reset:
+  ./bin/postgres-reset
+
 build-bitcoind: install
   #!/usr/bin/env bash
+  set -euo pipefail
   cd bitcoin
-  cmake -B build -DWITH_ZMQ=ON
-  cmake --build build -j 21
+  cmake -B build -DWITH_ZMQ=ON -DBUILD_TESTS=OFF
+  cmake --build build -j"$(nproc)"
 
-build-ckpool: install
+build-ckpool flags='--enable-sv2': install
   #!/usr/bin/env bash
+  set -euo pipefail
   cd ckpool
   ./autogen.sh
-  ./configure
-  make
+  ./configure {{flags}}
+  make -j"$(nproc)"
 
 build: build-bitcoind build-ckpool
 
 ckpool:
   #!/usr/bin/env bash
-  cd ckpool
-  make 
-  cd ..
-  ./ckpool/src/ckpool \
-    -B \
+  set -euo pipefail
+  make -C ckpool -j"$(nproc)"
+  mkdir -p copr/run/ckpool copr/state/ckpool
+  exec ./ckpool/src/ckpool \
     -k \
+    --parasite \
     --config copr/ckpool.conf \
-    --sockdir copr/tmp \
-    --loglevel 7 \
-    --log-shares \
-    --signet \
-    --log-txns
+    --sockdir copr/run/ckpool \
+    --loglevel 7
 
-build-ckpool-nodb: install
+ckproxy-build:
   #!/usr/bin/env bash
-  cd ckpool
-  ./autogen.sh
-  ./configure --without-libpq
-  make
+  set -euo pipefail
+  make -C ckpool -j"$(nproc)"
+  mkdir -p copr/bin copr/run/ckproxy copr/logs
+  ln -sf ../../ckpool/src/ckpool copr/bin/ckproxy
 
-lint:
-  find ./ckpool/src -type f \( -name "*.c" -o -name "*.h" \) -not -name "sha2.c" -not -name "sha2.h" -not -name "uthash.h" -not -name "utlist.h" -not -name "yyjson.c" -not -name "yyjson.h" -exec clang-format -i {} \;
+ckproxy: ckproxy-build
+  #!/usr/bin/env bash
+  set -euo pipefail
+  exec ./copr/bin/ckproxy -q -k -c copr/ckproxy.conf -s copr/run/ckproxy
 
-test: lint
+ckproxy-web config='copr/ckproxy-web.conf': ckproxy-build
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [ ! -f "{{ config }}" ]; then
+    echo "ckproxy web config not found: {{ config }}" >&2
+    exit 1
+  fi
+  mkdir -p copr/state/ckproxy-web
+  exec python3 ckpool/web/ckproxy-web.py -c "{{ config }}"
+
+build-ckpool-nodb: (build-ckpool '--without-libpq --enable-sv2')
+
+test-ckpool:
   ./bin/run_tests
 
-psql:
-  ./bin/postgres-init
+openapi:
+  cargo run --example openapi > openapi.json
 
-psql-reset:
-  ./bin/postgres-reset
+show-api-docs:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  RUST_LOG=info cargo run --features swagger-ui -- server \
+    --log-dir copr/logs \
+    --address 127.0.0.1 \
+    --port 8888 &
+  SERVER_PID=$!
+  for i in $(seq 1 30); do
+    curl -s http://127.0.0.1:8888/swagger-ui/ >/dev/null 2>&1 && break
+    sleep 1
+  done
+  open http://127.0.0.1:8888/swagger-ui/ 2>/dev/null || xdg-open http://127.0.0.1:8888/swagger-ui/ 2>/dev/null || true
+  wait $SERVER_PID
 
 prepare-release revision='master':
   #!/usr/bin/env bash

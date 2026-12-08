@@ -140,6 +140,22 @@ fn allocate_port() -> u16 {
         .port()
 }
 
+#[cfg(target_os = "linux")]
+fn pg_temp_db() -> PgTempDB {
+    let bin_path = Command::new("pg_config")
+        .arg("--bindir")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|path| PathBuf::from(path.trim()));
+
+    PgTempDB::from_builder(PgTempDBBuilder {
+        bin_path,
+        ..Default::default()
+    })
+}
+
 /// HTTP client for talking to spawned services
 #[allow(unused)]
 fn http_client() -> reqwest::Client {
@@ -275,8 +291,14 @@ fn next_json<T: DeserializeOwned>(r: &mut BufReader<ChildStdout>) -> T {
 }
 
 #[cfg(target_os = "linux")]
+const SIGNET_ADDRESS: &str = "tb1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqaqh7jw";
+
+#[cfg(target_os = "linux")]
+const POOL_ADDRESS: &str = "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc";
+
+#[cfg(target_os = "linux")]
 fn signet_username() -> Username {
-    "tb1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqaqh7jw.tick.abcdef@lnurl.com"
+    format!("{SIGNET_ADDRESS}.tick.abcdef@lnurl.com")
         .parse()
         .unwrap()
 }

@@ -4,3 +4,4 @@
 [submodule "ckpool"]
 	path = ckpool
 	url = https://git.parasite.dev/parasitepool/ckpool.git
+	branch = parasite
