@@ -10,6 +10,8 @@ pub enum Error {
     WrongNetwork { address: String, network: Network },
     #[snafu(display("funding script must be p2wpkh or p2tr"))]
     UnsupportedScript,
+    #[snafu(display("duplicate funding outpoint {outpoint}"))]
+    DuplicateFunding { outpoint: OutPoint },
     #[snafu(display(
         "payouts sum to {} sat but funding is only {} sat",
         payouts.to_sat(),
@@ -38,6 +40,10 @@ pub enum Error {
     Overflow,
     #[snafu(display("transaction would have no outputs"))]
     EmptyOutputs,
+    #[snafu(display("max_outputs must be at least 2"))]
+    MaxOutputsTooSmall,
+    #[snafu(display("change address error: {message}"))]
+    ChangeAddress { message: String },
     #[snafu(display("failed to construct psbt: {source}"))]
     Psbt { source: bitcoin::psbt::Error },
 }

@@ -1,15 +1,19 @@
 use {
     bitcoin::{
         Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn,
-        TxOut, Weight, Witness, absolute::LockTime, address::ParseError, consensus::encode,
+        TxOut, VarInt, Weight, Witness, absolute::LockTime, address::ParseError, consensus::encode,
         policy::MAX_STANDARD_TX_WEIGHT, transaction::Version,
     },
     snafu::Snafu,
+    std::collections::HashSet,
 };
 
 pub use {
     bitcoin,
-    builder::{Built, Class, Entry, TransactionBuilder},
+    builder::{
+        Built, Class, DisbursePlan, Entry, PlanOptions, PlannedTx, Schedule, SelectionPolicy,
+        TransactionBuilder, classify, plan_standard,
+    },
     error::{Error, Result},
 };
 
@@ -67,6 +71,7 @@ pub struct Plan {
     pub psbt: Psbt,
     pub fee: Amount,
     pub weight: Weight,
+    pub change: Option<Amount>,
 }
 
 impl Plan {
