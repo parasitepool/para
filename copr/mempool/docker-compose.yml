@@ -14,6 +14,27 @@ services:
       db:
         condition: service_healthy
 
+  fulcrum:
+    image: cculianu/fulcrum:latest
+    restart: no
+    stop_grace_period: 30s
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - "Fulcrum"
+      - "--bitcoind"
+      - "host.docker.internal:38332"
+      - "--rpcuser"
+      - "satoshi"
+      - "--rpcpassword"
+      - "nakamoto"
+      - "--tcp"
+      - "0.0.0.0:50001"
+      - "--polltime"
+      - "1.0"
+    tmpfs:
+      - /data
+
   api:
     image: mempool/backend:latest
     user: "1000:1000"
@@ -23,9 +44,12 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      MEMPOOL_BACKEND: "none"
+      MEMPOOL_BACKEND: "electrum"
       MEMPOOL_NETWORK: "signet"
       MEMPOOL_POLL_RATE_MS: "1000"
+      ELECTRUM_HOST: "fulcrum"
+      ELECTRUM_PORT: "50001"
+      ELECTRUM_TLS_ENABLED: "false"
       CORE_RPC_HOST: "host.docker.internal"
       CORE_RPC_PORT: "38332"
       CORE_RPC_USERNAME: "satoshi"
@@ -40,6 +64,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      fulcrum:
+        condition: service_started
 
   db:
     image: mariadb:10.5.21

@@ -1,0 +1,14 @@
+chain = "signet"
+data_dir = "copr/state/argus"
+address = "127.0.0.1"
+port = 8888
+admin_token = "123"
+
+[pool]
+aggregator = "http://127.0.0.1:8081"
+nodes = [
+        "http://127.0.0.1:8080"
+]
+
+[mempool]
+url = "http://127.0.0.1:8090/api"

@@ -37,7 +37,7 @@ impl Bitcoind {
 
         let info = bitcoind.client()?.get_blockchain_info().await?;
 
-        println!(
+        eprintln!(
             "Connected to bitcoind: chain={}, blocks={}",
             info.chain, info.blocks
         );

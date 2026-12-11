@@ -1,0 +1,243 @@
+set positional-arguments
+set working-directory := '..'
+
+copr           := source_directory()
+repo           := parent_directory(source_directory())
+ckpool_db      := "postgres://satoshi:nakamoto@127.0.0.1:5432/ckpool"
+aggregator_db  := "postgres://satoshi:nakamoto@127.0.0.1:5432/aggregator"
+node_url       := "http://127.0.0.1:8080"
+aggregator_url := "http://127.0.0.1:8081"
+
+init:
+  cargo run --release -p harness -- mine --address "tb1p2t4vk3fm56waz387ljlgskhlh9l2wx8uyutpd3mtcn4yslc8rd2qa4capz" --count 105
+
+reset: bitcoind-reset ckpool-reset psql-reset sparrow-reset
+
+bitcoind:
+  #!/usr/bin/env bash
+  exec "{{repo}}/bitcoin/build/bin/bitcoin-node" \
+    -datadir="{{copr}}" \
+    -signet
+
+bitcoind-reset:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if "{{repo}}/bitcoin/build/bin/bitcoin-cli" -datadir="{{copr}}" -signet getblockcount >/dev/null 2>&1; then
+    echo "bitcoind is still running; stop it before resetting signet" >&2
+    exit 1
+  fi
+  docker compose -f "{{copr}}/mempool/docker-compose.yml" down -v --remove-orphans
+  rm -rf "{{copr}}/signet" "{{copr}}/state/wallet/signet"
+  echo "Reset mempool and removed {{copr}}/signet and {{copr}}/state/wallet/signet"
+
+psql-init:
+  ./bin/postgres-init ckpool
+  ./bin/postgres-init aggregator
+
+psql-reset:
+  ./bin/postgres-reset ckpool
+  ./bin/postgres-reset aggregator
+
+ckpool:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  make -C ckpool -j"$(nproc)"
+  mkdir -p copr/run/ckpool copr/state/ckpool
+  exec ./ckpool/src/ckpool \
+    --parasite \
+    --config copr/ckpool.conf \
+    --sockdir copr/run/ckpool \
+    --loglevel 7
+
+ckpool-reset:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if pgrep -f 'ckpool.*copr/ckpool\.conf' >/dev/null 2>&1; then
+    echo "ckpool is still running; stop it before resetting" >&2
+    exit 1
+  fi
+  rm -rf "{{copr}}/logs" "{{copr}}/run/ckpool"
+  mkdir -p "{{copr}}/logs/pool" "{{copr}}/logs/users"
+  echo "Cleared {{copr}}/logs and {{copr}}/run/ckpool (kept SV2 keys in {{copr}}/state/ckpool)"
+
+server *args='':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "{{copr}}/logs" "{{copr}}/state/server"
+  cd "{{copr}}/state/server"
+  RUST_LOG=info cargo run --manifest-path "{{repo}}/Cargo.toml" --features swagger-ui -- server \
+    --log-dir "{{copr}}/logs" \
+    --data-dir . \
+    --database-url {{ckpool_db}} \
+    --address 127.0.0.1 \
+    --port 8080 \
+    --sync-endpoint {{aggregator_url}} \
+    {{args}}
+
+aggregator *args='':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "{{copr}}/logs" "{{copr}}/state/aggregator"
+  cd "{{copr}}/state/aggregator"
+  RUST_LOG=info cargo run --manifest-path "{{repo}}/Cargo.toml" --features swagger-ui -- server \
+    --log-dir "{{copr}}/logs" \
+    --data-dir . \
+    --database-url {{aggregator_db}} \
+    --address 127.0.0.1 \
+    --port 8081 \
+    --nodes {{node_url}} \
+    {{args}}
+
+argus *args='':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "{{copr}}/state/argus"
+  RUST_LOG=info cargo run --manifest-path "{{parent_directory(repo)}}/argus/Cargo.toml" -- server \
+    --config "{{copr}}/argus.toml" \
+    --data-dir "{{copr}}/state/argus" \
+    {{args}}
+
+sparrow *args='':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  sparrow_dir="{{copr}}/state/sparrow"
+  mkdir -p "$sparrow_dir/signet"
+  if [ ! -f "$sparrow_dir/signet/config" ]; then
+    cat > "$sparrow_dir/signet/config" <<EOF
+  {
+    "mode": "ONLINE",
+    "checkNewVersions": false,
+    "showTransactionHex": true,
+    "serverType": "BITCOIN_CORE",
+    "coreServer": "http://127.0.0.1:38332",
+    "recentCoreServers": [
+      "http://127.0.0.1:38332"
+    ],
+    "coreAuthType": "USERPASS",
+    "coreAuth": "satoshi:nakamoto",
+    "coreDataDir": "{{copr}}/signet"
+  }
+  EOF
+  fi
+  sparrow_bin=$(command -v sparrow || command -v Sparrow || echo /opt/sparrowwallet/bin/Sparrow)
+  exec "$sparrow_bin" --dir "$sparrow_dir" --network signet {{args}}
+
+sparrow-reset:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if pgrep -f 'Sparrow.*copr/state/sparrow' >/dev/null 2>&1; then
+    echo "Sparrow is still running; close it before resetting" >&2
+    exit 1
+  fi
+  rm -rf "{{copr}}/state/sparrow"
+  echo "Removed {{copr}}/state/sparrow"
+
+miner port='42071' *args='':
+  cargo run --release -- miner \
+    127.0.0.1:{{port}} \
+    --authority-pubkey 9bEd2kDd9rwAoxZEHGsXUZU13NgpbaTTDLgPN889Setjuyc4JST \
+    --username tb1pp8d9pmzh7l7ptk5n5rav8cxze74ktassddjgaz8lgcn8p9ztzqhs6x9cl8.miner \
+    --password x \
+    --cpu-cores 10 \
+    {{args}}
+
+mine count='1':
+  cargo run --release -p harness -- mine --address "tb1p2t4vk3fm56waz387ljlgskhlh9l2wx8uyutpd3mtcn4yslc8rd2qa4capz" --count {{count}}
+
+fake-mine:
+  cargo run -p harness -- fake-mine \
+    --database-url {{ckpool_db}} \
+    --miners 300 \
+    --dust-count 1
+
+wallet +args='balance':
+  cargo run -- \
+    wallet \
+    --data-dir "{{copr}}/para" \
+    --chain signet \
+    --bitcoin-rpc-username satoshi \
+    --bitcoin-rpc-password nakamoto \
+    --bitcoin-rpc-port 38332 \
+    --descriptor "tr([dea3fb4a/86'/1'/0']tprv8gwiVyVAJwGJEemH1y8SfcY9SzTod9a2xE3FyvRNs48zhqALNZbArLj8yBXjo6NGFrzW3Qe8UMJQa77MqkVst45iuxTfw1mtocfRGBewmxo/0/*)#atez75tt" \
+    --birthday 13000 \
+    {{args}}
+
+payouts-wallet +args='balance':
+  cargo run -- \
+    wallet \
+    --data-dir "{{copr}}/state/wallet" \
+    --chain signet \
+    --bitcoin-rpc-username satoshi \
+    --bitcoin-rpc-password nakamoto \
+    --bitcoin-rpc-port 38332 \
+    --descriptor "tr([dea3fb4a/86h/1h/0h]tpubDDdkePXQTJwy87o4uco352CG21yjnUkwXXe3GSTgHKwPYKR6zxQm2qM19JpMf4WYWiNMPJ8QyzfBxqoNdgdxJxZWaxkZ9at6wmCXBFpU1Ut/<0;1>/*)#mwg03vcd" \
+    --birthday 0 \
+    {{args}}
+
+pool:
+  cargo run --features reload -- \
+    pool \
+    --chain signet \
+    --data-dir "{{copr}}/para" \
+    --address 0.0.0.0 \
+    --bitcoin-rpc-username satoshi \
+    --bitcoin-rpc-password nakamoto \
+    --bitcoin-rpc-port 38332 \
+    --http-port 8080 \
+    --http-admin-token 123 \
+    --start-diff 0.00001 \
+    --vardiff-window 10 \
+    --vardiff-period 1 \
+    --zmq-block-notifications tcp://127.0.0.1:28332
+
+proxy:
+  cargo run --features reload -- \
+    proxy \
+    --chain signet \
+    --data-dir "{{copr}}/para" \
+    --bitcoin-rpc-username satoshi \
+    --bitcoin-rpc-password nakamoto \
+    --bitcoin-rpc-port 38332 \
+    --address 0.0.0.0 \
+    --port 42071 \
+    --upstream tb1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqaqh7jw.proxy@127.0.0.1:42069 \
+    --http-port 8081 \
+    --http-admin-token 123 \
+    --start-diff 0.00001 \
+    --vardiff-window 10 \
+    --vardiff-period 1
+
+router:
+  cargo run --features reload -- \
+    router \
+    --chain signet \
+    --data-dir "{{copr}}/para" \
+    --bitcoin-rpc-username satoshi \
+    --bitcoin-rpc-password nakamoto \
+    --bitcoin-rpc-port 38332 \
+    --address 0.0.0.0 \
+    --port 42070 \
+    --http-port 8082 \
+    --http-admin-token 123 \
+    --start-diff 0.00001 \
+    --vardiff-window 10 \
+    --vardiff-period 1 \
+    --tick-interval 10 \
+    --sink-order tb1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqaqh7jw.router@127.0.0.1:42069 \
+    --wallet-birthday 13000 \
+    --descriptor "tr([6cf75d5c/86'/1'/0']tprv8gNWXLKSxxW1GdLWjDscZzfy5A2jWYW5Yh7XxB9EtrAB4yNeJRezY7McT86yhHSD6cRTnjtHWV9JZMJ2taba3QvXNT92Tr7L3tkFWGTUBVX/0/*)#4jdqs9ss"
+
+harness:
+  cargo run -p harness -- spawn
+
+flood:
+  cargo run -p harness -- flood
+
+flood-continuous:
+  cargo run -p harness -- flood --continuous 5000000
+
+mempool:
+  docker compose -f "{{copr}}/mempool/docker-compose.yml" up
+
+mempool-down:
+  docker compose -f "{{copr}}/mempool/docker-compose.yml" down -v --remove-orphans

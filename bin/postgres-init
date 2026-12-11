@@ -2,6 +2,12 @@
 
 set -euxo pipefail
 
+DB_NAME="${1:-ckpool}"
+if [[ ! "$DB_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+  echo "Invalid database name: $DB_NAME" >&2
+  exit 1
+fi
+
 # Install PostgreSQL if not installed
 if ! dpkg -s postgresql >/dev/null 2>&1; then
   sudo apt-get install -y postgresql postgresql-contrib
@@ -19,8 +25,8 @@ fi
 
 sudo -u postgres psql -c "ALTER ROLE satoshi WITH LOGIN PASSWORD 'nakamoto';"
 
-if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='ckpool'" | grep -q 1; then
-  sudo -u postgres psql -c "CREATE DATABASE ckpool OWNER satoshi;"
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${DB_NAME}'" | grep -q 1; then
+  sudo -u postgres createdb -O satoshi "$DB_NAME"
 fi
 
 # Modify pg_hba.conf to use md5 authentication for local connections
@@ -42,7 +48,7 @@ sudo sed -i '/^host.*all.*all.*127.0.0.1\/32/c\host all all 127.0.0.1/32 md5' $P
 sudo systemctl reload postgresql
 
 # Create table if it doesn't exist (now using -h localhost to force TCP connection)
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS shares (
       id BIGSERIAL PRIMARY KEY,
       blockheight INTEGER,
@@ -71,14 +77,14 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   )
   "
 # Create blockheight index if it it does not exist
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE INDEX CONCURRENTLY IF NOT EXISTS
       idx_shares_blockheight ON
       shares (blockheight);
   "
 
 # Create remote_share table if it doesn't exist (now using -h localhost to force TCP connection)
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS remote_shares (
       id BIGINT,
       origin TEXT,
@@ -110,7 +116,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   )
   "
 # Create blockheight index if it it does not exist
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE INDEX CONCURRENTLY IF NOT EXISTS
       idx_remote_shares_blockheight ON
       remote_shares (blockheight);
@@ -118,14 +124,14 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
 # Covering index for round participation queries (index-only scans).
 # INCLUDE both sdiff (top_diff = MAX(sdiff)) and diff (total_work = SUM(diff))
 # so the round_participation_current refresh doesn't need heap fetches.
-HAS_DIFF_INCLUDE=$(PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -tAc \
+HAS_DIFF_INCLUDE=$(PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -tAc \
   "SELECT 1 FROM pg_indexes WHERE indexname='idx_remote_shares_round_participation' AND indexdef LIKE '%sdiff, diff%'")
 if [ "$HAS_DIFF_INCLUDE" != "1" ]; then
-  PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+  PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
     DROP INDEX CONCURRENTLY IF EXISTS idx_remote_shares_round_participation;
     "
 fi
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE INDEX CONCURRENTLY IF NOT EXISTS
       idx_remote_shares_round_participation ON
       remote_shares (blockheight, username)
@@ -134,7 +140,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   "
 
 # This is wildly unacceptable and demonstrates why we made need to move to an internal query-library model
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE OR REPLACE FUNCTION compress_shares(
       window_start_val BIGINT,
       window_end_val BIGINT
@@ -244,7 +250,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   END \$\$;
   "
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
       username VARCHAR(128) NOT NULL,
@@ -259,7 +265,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   )
   "
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS blocks (
       id SERIAL PRIMARY KEY,
       blockheight INTEGER UNIQUE NOT NULL,
@@ -273,14 +279,14 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
       rewards_processed BOOLEAN DEFAULT FALSE
   )
   "
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   INSERT INTO blocks (blockheight, blockhash, confirmed)
   SELECT 0, '0000000000000000000000000000000000000000000000000000000000000000', FALSE
   WHERE NOT EXISTS (SELECT 1 FROM blocks);
 "
 
 # History table for completed round participation (computed once per block, stored permanently)
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS round_participation_history (
       blockheight INTEGER NOT NULL,
       username TEXT NOT NULL,
@@ -291,7 +297,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   )
   "
 # Add total_work to pre-existing history tables (populated by the startup backfill).
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   ALTER TABLE round_participation_history
       ADD COLUMN IF NOT EXISTS total_work DOUBLE PRECISION NOT NULL DEFAULT 0;
   "
@@ -299,17 +305,17 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
 # Materialized view for current (in-progress) round participation.
 # If an older matview exists without the total_work column, drop it so it is
 # rebuilt below with the new definition (rebuildable derived state, no data loss).
-MATVIEW_EXISTS=$(PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -tAc "SELECT 1 FROM pg_matviews WHERE matviewname='round_participation_current'")
+MATVIEW_EXISTS=$(PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -tAc "SELECT 1 FROM pg_matviews WHERE matviewname='round_participation_current'")
 if [ "$MATVIEW_EXISTS" = "1" ]; then
-  HAS_TOTAL_WORK=$(PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -tAc \
+  HAS_TOTAL_WORK=$(PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -tAc \
     "SELECT 1 FROM pg_attribute WHERE attrelid='round_participation_current'::regclass AND attname='total_work' AND NOT attisdropped")
   if [ "$HAS_TOTAL_WORK" != "1" ]; then
-    PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "DROP MATERIALIZED VIEW round_participation_current;"
+    PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "DROP MATERIALIZED VIEW round_participation_current;"
     MATVIEW_EXISTS=""
   fi
 fi
 if [ "$MATVIEW_EXISTS" != "1" ]; then
-  PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+  PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
     CREATE MATERIALIZED VIEW round_participation_current AS
     SELECT
         COALESCE(rs.username, '') AS username,
@@ -321,13 +327,13 @@ if [ "$MATVIEW_EXISTS" != "1" ]; then
         AND rs.reject_reason IS NULL
     GROUP BY rs.username;
     "
-  PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+  PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
     CREATE UNIQUE INDEX idx_round_participation_current_username
         ON round_participation_current (username);
     "
 fi
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS accounts
   (
       id               BIGSERIAL PRIMARY KEY,
@@ -340,13 +346,13 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
       updated_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW()
   )
   "
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE INDEX IF NOT EXISTS idx_accounts_username ON accounts (username);
   CREATE INDEX IF NOT EXISTS idx_accounts_lnurl ON accounts (lnurl);
   CREATE INDEX IF NOT EXISTS idx_accounts_past_lnurls ON accounts USING GIN (past_lnurls);
 "
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS account_metadata
   (
       id          BIGSERIAL PRIMARY KEY,
@@ -356,11 +362,11 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
       updated_at  TIMESTAMP WITH TIME ZONE DEFAULT NOW()
   )
   "
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE INDEX IF NOT EXISTS idx_account_metadata_account_id ON account_metadata (account_id);
 "
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE TABLE IF NOT EXISTS node_tokens (
     name TEXT PRIMARY KEY,
     token_hash BYTEA NOT NULL UNIQUE,
@@ -389,7 +395,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
       CONSTRAINT unique_payout_per_block UNIQUE (account_id, blockheight_end)
   )
   "
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE INDEX IF NOT EXISTS idx_payouts_accounts_id ON payouts (account_id);
   CREATE INDEX IF NOT EXISTS idx_payouts_status ON payouts (status);
   CREATE INDEX IF NOT EXISTS idx_payouts_blockheight_range ON payouts (blockheight_start, blockheight_end);
@@ -397,7 +403,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   CREATE INDEX IF NOT EXISTS idx_payouts_user_status ON payouts (account_id, status);
 "
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE OR REPLACE FUNCTION update_payouts_modified()
       RETURNS TRIGGER AS
   \$\$
@@ -419,7 +425,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
   EXECUTE FUNCTION update_payouts_modified();
   "
 
-PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
+PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d "$DB_NAME" -c "
   CREATE OR REPLACE FUNCTION refresh_accounts()
       RETURNS BIGINT AS
   \$\$
@@ -494,7 +500,7 @@ PGPASSWORD="nakamoto" psql -h localhost -U satoshi -d ckpool -c "
 
 # Drop cluster superuser now that every object above exists.
 # This must stay last
-sudo -u postgres psql -d ckpool -v ON_ERROR_STOP=1 -c "
+sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 -c "
   ALTER ROLE satoshi WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
   ALTER ROLE satoshi SET search_path = public;
   "
@@ -506,9 +512,9 @@ if [ "$(sudo -u postgres psql -tAc "SELECT rolsuper FROM pg_roles WHERE rolname=
 fi
 
 echo "PostgreSQL is running"
-echo "Database: ckpool"
-echo "User: satoshi (NOSUPERUSER; owns the ckpool schema)"
+echo "Database: $DB_NAME"
+echo "User: satoshi (NOSUPERUSER; owns the $DB_NAME schema)"
 echo "Password: nakamoto"
 echo "Tables: shares, remote_shares, users, blocks, round_participation_history, accounts, account_metadata, node_tokens, payouts"
 echo "Matview: round_participation_current"
-echo "Connection string: dbname=ckpool user=satoshi password=nakamoto host=localhost"
+echo "Connection string: dbname=$DB_NAME user=satoshi password=nakamoto host=localhost"

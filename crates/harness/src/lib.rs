@@ -1,8 +1,9 @@
 use {
-    anyhow::{Error, bail},
+    anyhow::{Error, anyhow, bail},
     bitcoin::{
         Address, Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
         absolute::LockTime,
+        address::NetworkUnchecked,
         blockdata::{opcodes::OP_TRUE, script::Builder},
         hashes::{Hash, HashEngine, Hmac, hmac, sha256},
         transaction::Version,
@@ -13,7 +14,7 @@ use {
         traits::{Broadcaster, Reader},
     },
     cargo_metadata::MetadataCommand,
-    clap::{Parser, Subcommand},
+    clap::{Args, Parser, Subcommand},
     rand::{RngCore, rng},
     serde::{Deserialize, Serialize},
     serde_json::json,
@@ -33,6 +34,8 @@ use {
 };
 
 pub mod bitcoind;
+pub mod mine;
+pub mod seed;
 
 type Result<T = (), E = Error> = std::result::Result<T, E>;
 
@@ -61,21 +64,75 @@ pub struct Cli {
 pub enum Commands {
     Spawn,
     Flood {
-        #[arg(long, default_value = "38332")]
-        rpc_port: u16,
-        #[arg(long, default_value = "satoshi")]
-        rpc_user: String,
-        #[arg(long, default_value = "nakamoto")]
-        rpc_password: String,
-        #[arg(long, default_value = "28332")]
-        zmq_port: u16,
-        #[arg(long, default_value = "signet")]
-        network: String,
+        #[command(flatten)]
+        rpc: RpcArgs,
         #[arg(long)]
         breadth: Option<u64>,
         #[arg(long)]
         continuous: Option<u64>,
     },
+    Mine(MineArgs),
+    FakeMine(FakeMineArgs),
+}
+
+#[derive(Args)]
+pub struct RpcArgs {
+    #[arg(long, default_value = "38332")]
+    pub rpc_port: u16,
+    #[arg(long, default_value = "satoshi")]
+    pub rpc_user: String,
+    #[arg(long, default_value = "nakamoto")]
+    pub rpc_password: String,
+    #[arg(long, default_value = "28332")]
+    pub zmq_port: u16,
+    #[arg(long, default_value = "signet")]
+    pub network: String,
+}
+
+impl RpcArgs {
+    async fn connect(&self, with_output: bool) -> Result<Bitcoind> {
+        let network = parse_network(&self.network);
+        Bitcoind::connect(
+            self.rpc_port,
+            self.rpc_user.clone(),
+            self.rpc_password.clone(),
+            self.zmq_port,
+            network,
+            with_output,
+        )
+        .await
+    }
+}
+
+#[derive(Args)]
+pub struct MineArgs {
+    #[command(flatten)]
+    pub rpc: RpcArgs,
+    #[arg(long)]
+    pub address: Address<NetworkUnchecked>,
+    #[arg(long, default_value_t = 1)]
+    pub count: u64,
+}
+
+#[derive(Args)]
+pub struct FakeMineArgs {
+    #[arg(
+        long,
+        default_value = "postgres://satoshi:nakamoto@127.0.0.1:5432/ckpool"
+    )]
+    pub database_url: String,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
+    #[arg(long, default_value_t = 10)]
+    pub miners: usize,
+    #[arg(long, default_value_t = 1)]
+    pub dust_count: usize,
+    #[arg(long, default_value_t = 10)]
+    pub interval: u64,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    #[arg(long)]
+    pub once: bool,
 }
 
 fn parse_network(s: &str) -> Network {
@@ -105,25 +162,14 @@ pub fn main() {
         .block_on(async {
             match cli.command {
                 Some(Commands::Flood {
-                    rpc_port,
-                    rpc_user,
-                    rpc_password,
-                    zmq_port,
-                    network,
+                    rpc,
                     breadth,
                     continuous,
                 }) => {
-                    let network = parse_network(&network);
-                    let bitcoind = Bitcoind::connect(
-                        rpc_port,
-                        rpc_user,
-                        rpc_password,
-                        zmq_port,
-                        network,
-                        true,
-                    )
-                    .await
-                    .expect("Failed to connect to bitcoind");
+                    let bitcoind = rpc
+                        .connect(true)
+                        .await
+                        .expect("Failed to connect to bitcoind");
 
                     if let Some(target_bytes) = continuous {
                         println!(
@@ -155,6 +201,46 @@ pub fn main() {
                                 process::exit(1);
                             }
                         }
+                    }
+                }
+
+                Some(Commands::Mine(args)) => {
+                    let result = async {
+                        let bitcoind = args.rpc.connect(true).await?;
+                        mine::run(&bitcoind, args).await
+                    }
+                    .await;
+
+                    match result {
+                        Ok(blocks) => {
+                            println!("{}", serde_json::to_string_pretty(&blocks).unwrap());
+                        }
+                        Err(e) => {
+                            eprintln!("Error: {e:#}");
+                            process::exit(1);
+                        }
+                    }
+                }
+
+                Some(Commands::FakeMine(args)) => {
+                    let result = async {
+                        let bitcoind = args.rpc.connect(false).await?;
+                        let config = seed::FakeMineConfig {
+                            database_url: args.database_url,
+                            network: bitcoind.network,
+                            miners: args.miners,
+                            dust_count: args.dust_count,
+                            interval: Duration::from_secs(args.interval),
+                            seed: args.seed,
+                            once: args.once,
+                        };
+                        seed::run_loop(&config, &bitcoind, &SHUTTING_DOWN).await
+                    }
+                    .await;
+
+                    if let Err(e) = result {
+                        eprintln!("Error: {e:#}");
+                        process::exit(1);
                     }
                 }
 

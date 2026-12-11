@@ -2,15 +2,27 @@
 
 set -euo pipefail
 
+DB_NAME="${1:-ckpool}"
+if [[ ! "$DB_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+  echo "Invalid database name: $DB_NAME" >&2
+  exit 1
+fi
+
 script=${BASH_SOURCE[0]}
 [ -e "$script" ] || script=$(command -v -- "$script")
 cd "$(dirname -- "$(readlink -f -- "$script")")/.."
 
-echo "Resetting database ckpool (ckpool + para schema)"
+echo "Resetting database $DB_NAME (ckpool + para schema)"
 
-sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
-  -c "DROP DATABASE IF EXISTS ckpool WITH (FORCE);"
+sudo -u postgres dropdb --if-exists --force "$DB_NAME"
 
-rm -f current_id.txt copr/state/server/current_id.txt
+case "$DB_NAME" in
+  ckpool)
+    rm -f current_id.txt copr/state/server/current_id.txt
+    ;;
+  aggregator)
+    rm -f copr/state/aggregator/current_id.txt
+    ;;
+esac
 
-exec ./bin/postgres-init
+exec ./bin/postgres-init "$DB_NAME"
