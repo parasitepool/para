@@ -1,7 +1,7 @@
 use {
     super::*,
     controller::{Backend, Controller},
-    hasher::Hasher,
+    hasher::{Hasher, HasherError},
     metrics::Metrics,
 };
 

@@ -57,7 +57,6 @@ impl Session {
                             ntime: notify.ntime.into(),
                             nbits: notify.nbits.into(),
                             version_mask: *version_mask,
-                            clean_jobs: notify.clean_jobs,
                             merkle: MerkleSource::Stratum {
                                 coinb1: notify.coinb1,
                                 coinb2: notify.coinb2,
@@ -136,27 +135,27 @@ impl Session {
         }
     }
 
-    async fn submit_share(
-        &self,
-        job_id: JobId,
-        header: Header,
-        enonce2: Extranonce,
-        version_bits: Option<Version>,
-    ) {
+    async fn submit_share(&self, found: &FoundShare) -> ShareSubmission {
         match self {
             Self::Stratum { client, .. } => {
                 match client
                     .submit(
-                        job_id,
-                        enonce2,
-                        header.time.into(),
-                        header.nonce.into(),
-                        version_bits,
+                        found.job_id,
+                        found.enonce2.clone(),
+                        found.header.time.into(),
+                        found.header.nonce.into(),
+                        found.version_bits,
                     )
                     .await
                 {
-                    Err(err) => warn!("Failed to submit share for job {job_id}: {err}"),
-                    Ok(_) => info!("Share for job {job_id} submitted successfully"),
+                    Err(err) => {
+                        warn!("Failed to submit share for job {}: {err}", found.job_id);
+                        ShareSubmission::Rejected
+                    }
+                    Ok(_) => {
+                        info!("Share for job {} submitted successfully", found.job_id);
+                        ShareSubmission::Accepted
+                    }
                 }
             }
             Self::Sv2 {
@@ -165,16 +164,22 @@ impl Session {
                 let result = client
                     .submit_shares_extended(sv2::client::SubmitExtended {
                         channel_id: tracker.channel_id(),
-                        job_id: u64::from(job_id) as u32,
-                        nonce: header.nonce,
-                        ntime: header.time,
-                        version: header.version.to_consensus() as u32,
-                        extranonce: enonce2.as_bytes().to_vec(),
+                        job_id: u64::from(found.job_id) as u32,
+                        nonce: found.header.nonce,
+                        ntime: found.header.time,
+                        version: found.header.version.to_consensus() as u32,
+                        extranonce: found.enonce2.as_bytes().to_vec(),
                     })
                     .await;
                 match result {
-                    Err(err) => warn!("Failed to submit SV2 share for job {job_id}: {err}"),
-                    Ok(_) => info!("SV2 share for job {job_id} submitted successfully"),
+                    Err(err) => {
+                        warn!("Failed to submit SV2 share for job {}: {err}", found.job_id);
+                        ShareSubmission::Rejected
+                    }
+                    Ok(_) => {
+                        info!("SV2 share for job {} submitted successfully", found.job_id);
+                        ShareSubmission::Accepted
+                    }
                 }
             }
         }
@@ -205,7 +210,6 @@ struct Work {
     ntime: u32,
     nbits: CompactTarget,
     version_mask: Option<Version>,
-    clean_jobs: bool,
     merkle: MerkleSource,
 }
 
@@ -229,7 +233,6 @@ impl Work {
             ntime: active.ntime,
             nbits: CompactTarget::from_consensus(active.prevhash.nbits),
             version_mask,
-            clean_jobs: active.clean_jobs,
             merkle: MerkleSource::Sv2 {
                 coinbase_tx_prefix: active.job.coinbase_tx_prefix,
                 extranonce_prefix: tracker.extranonce_prefix().to_vec(),
@@ -255,6 +258,11 @@ struct FoundShare {
     enonce1: Extranonce,
     enonce2: Extranonce,
     version_bits: Option<Version>,
+}
+
+enum ShareSubmission {
+    Accepted,
+    Rejected,
 }
 
 enum Action {
@@ -551,24 +559,30 @@ impl Controller {
             found.version_bits
         );
 
+        let submission = session.submit_share(&found).await;
+
+        self.record_submitted_share(found, submission)
+    }
+
+    fn record_submitted_share(
+        &mut self,
+        found: FoundShare,
+        submission: ShareSubmission,
+    ) -> Option<Action> {
+        if matches!(submission, ShareSubmission::Rejected) {
+            self.metrics.add_rejected_share();
+            return None;
+        }
+
         self.shares.push(Share {
             enonce1: found.enonce1,
-            enonce2: found.enonce2.clone(),
+            enonce2: found.enonce2,
             job_id: found.job_id,
             nonce: found.header.nonce.into(),
             ntime: found.header.time.into(),
             username: self.username.clone(),
             version_bits: found.version_bits,
         });
-
-        session
-            .submit_share(
-                found.job_id,
-                found.header,
-                found.enonce2,
-                found.version_bits,
-            )
-            .await;
 
         match self.mode {
             Mode::ShareFound => {
@@ -684,6 +698,7 @@ impl Controller {
                                     })
                                     .await;
                             }
+                            Ok(Err(HasherError::Cancelled { .. })) => break,
                             Ok(Err(err)) => {
                                 warn!("Hasher failed on core {core_id}: {err}");
                                 if cancel.is_cancelled() {
@@ -711,7 +726,6 @@ impl Controller {
                     merkle_path,
                     ..
                 } => Some(Work {
-                    clean_jobs: true,
                     merkle: MerkleSource::Sv2 {
                         coinbase_tx_prefix: coinbase_tx_prefix.clone(),
                         extranonce_prefix: new_prefix.clone(),
@@ -731,13 +745,7 @@ impl Controller {
     fn publish_work(&mut self, work: Work) {
         info!("New job: job_id={}", work.job_id);
 
-        let cancel = if work.clean_jobs {
-            self.cancel_hashers()
-        } else {
-            self.hasher_cancel
-                .clone()
-                .unwrap_or_else(|| self.cancel_hashers())
-        };
+        let cancel = self.cancel_hashers();
 
         self.work_tx.send_replace(Some((work, cancel)));
     }
@@ -787,4 +795,238 @@ fn next_enonce2(enonce2: &Mutex<Extranonce>) -> Extranonce {
     let current = guard.clone();
     guard.increment_wrapping();
     current
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        bitcoin::{WitnessProgram, WitnessVersion},
+        serde_json::Value,
+        tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    };
+
+    fn test_controller(mode: Mode) -> Controller {
+        let (share_tx, share_rx) = mpsc::channel(8);
+        let (work_tx, work_rx) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        let addr = Address::from_witness_program(
+            WitnessProgram::new(WitnessVersion::V1, &[0; 32]).unwrap(),
+            Network::Regtest,
+        );
+
+        Controller {
+            backend: Backend::Sv2 {
+                endpoint: "127.0.0.1:42071".to_string(),
+                transport: sv2::client::Transport::Plaintext,
+                timeout: Duration::from_secs(1),
+            },
+            cpu_cores: 1,
+            disable_version_rolling: false,
+            enonce2: Arc::new(Mutex::new(Extranonce::zeros(4))),
+            hasher_cancel: None,
+            hashers: TaskTracker::new(),
+            hasher_handles: Vec::new(),
+            metrics: Arc::new(Metrics::new()),
+            work_rx,
+            work_tx,
+            mode,
+            pool_target: Arc::new(Mutex::new(Difficulty::default().to_target())),
+            cancel,
+            share_rx,
+            share_tx,
+            shares: Vec::new(),
+            throttle: f64::MAX,
+            nominal_hash_rate: 1.0,
+            username: format!("{addr}.foo").parse().unwrap(),
+        }
+    }
+
+    fn test_work(job_id: u64) -> Work {
+        Work {
+            job_id: JobId::from(job_id),
+            prev_blockhash: BlockHash::all_zeros(),
+            version: Version::from(0x2000_0000),
+            ntime: 1,
+            nbits: CompactTarget::from_consensus(0x207f_ffff),
+            version_mask: None,
+            merkle: MerkleSource::Sv2 {
+                coinbase_tx_prefix: Vec::new(),
+                extranonce_prefix: vec![1, 2, 3, 4],
+                coinbase_tx_suffix: Vec::new(),
+                merkle_path: Vec::new(),
+            },
+        }
+    }
+
+    fn found_share(job_id: u64, meets_block_pow: bool) -> FoundShare {
+        let mut header = Header {
+            version: block::Version::TWO,
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 1,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        while header.validate_pow(header.bits.into()).is_ok() != meets_block_pow {
+            header.nonce += 1;
+        }
+        FoundShare {
+            job_id: JobId::from(job_id),
+            header,
+            enonce1: Extranonce::zeros(4),
+            enonce2: Extranonce::zeros(4),
+            version_bits: None,
+        }
+    }
+
+    #[test]
+    fn publish_work_cancels_previous_job_on_every_update() {
+        let mut controller = test_controller(Mode::BlockFound);
+
+        controller.publish_work(test_work(1));
+        let (work1, cancel1) = controller.work_rx.borrow().clone().unwrap();
+        assert_eq!(work1.job_id, JobId::from(1));
+        assert!(!cancel1.is_cancelled());
+
+        controller.publish_work(test_work(2));
+        assert!(cancel1.is_cancelled());
+
+        let (work2, cancel2) = controller.work_rx.borrow().clone().unwrap();
+        assert_eq!(work2.job_id, JobId::from(2));
+        assert!(!cancel2.is_cancelled());
+    }
+
+    #[test]
+    fn rejected_share_does_not_record_or_shutdown() {
+        #[track_caller]
+        fn case(mode: Mode) {
+            let mut controller = test_controller(mode);
+            let found = found_share(1, true);
+
+            assert!(
+                controller
+                    .record_submitted_share(found, ShareSubmission::Rejected)
+                    .is_none()
+            );
+            assert!(controller.shares.is_empty());
+            assert_eq!(controller.metrics.total_rejected_shares(), 1);
+
+            let found = found_share(2, true);
+            assert!(matches!(
+                controller.record_submitted_share(found, ShareSubmission::Accepted),
+                Some(Action::Shutdown)
+            ));
+            assert_eq!(controller.shares.len(), 1);
+            assert_eq!(controller.shares[0].job_id, JobId::from(2));
+        }
+
+        case(Mode::BlockFound);
+        case(Mode::ShareFound);
+    }
+
+    #[test]
+    fn accepted_share_keeps_mining_when_exit_condition_unmet() {
+        #[track_caller]
+        fn case(mode: Mode, meets_block_pow: bool) {
+            let mut controller = test_controller(mode);
+
+            assert!(
+                controller
+                    .record_submitted_share(
+                        found_share(1, meets_block_pow),
+                        ShareSubmission::Rejected
+                    )
+                    .is_none()
+            );
+            assert!(controller.shares.is_empty());
+            assert_eq!(controller.metrics.total_rejected_shares(), 1);
+
+            assert!(
+                controller
+                    .record_submitted_share(
+                        found_share(2, meets_block_pow),
+                        ShareSubmission::Accepted
+                    )
+                    .is_none()
+            );
+            assert_eq!(controller.shares.len(), 1);
+            assert_eq!(controller.shares[0].job_id, JobId::from(2));
+        }
+
+        case(Mode::Continuous, true);
+        case(Mode::BlockFound, false);
+    }
+
+    #[tokio::test]
+    async fn handle_found_share_submits_and_handles_reject_then_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = socket.into_split();
+            let mut reader = BufReader::new(read_half);
+
+            for accepted in [false, true] {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+
+                let response = if accepted {
+                    json!({
+                        "id": request["id"],
+                        "result": true,
+                        "error": null,
+                    })
+                } else {
+                    json!({
+                        "id": request["id"],
+                        "result": null,
+                        "error": [21, "Job not found", null],
+                    })
+                };
+
+                write_half
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut controller = test_controller(Mode::BlockFound);
+        let client = stratum::client::Client::new(
+            addr.to_string(),
+            controller.username.clone(),
+            None,
+            "foo".into(),
+            Duration::from_secs(5),
+        );
+        let events = client.connect().await.unwrap();
+
+        let session = Session::Stratum {
+            client,
+            events,
+            enonce1: Extranonce::zeros(4),
+            version_mask: None,
+        };
+
+        assert!(
+            controller
+                .handle_found_share(Some(found_share(1, true)), &session)
+                .await
+                .is_none()
+        );
+        assert!(controller.shares.is_empty());
+        assert_eq!(controller.metrics.total_rejected_shares(), 1);
+
+        assert!(matches!(
+            controller
+                .handle_found_share(Some(found_share(2, true)), &session)
+                .await,
+            Some(Action::Shutdown)
+        ));
+        assert_eq!(controller.shares.len(), 1);
+        assert_eq!(controller.shares[0].job_id, JobId::from(2));
+    }
 }

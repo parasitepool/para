@@ -8,6 +8,7 @@ struct HashRateCounter {
 pub(crate) struct Metrics {
     hashes: AtomicU64,
     shares: AtomicU64,
+    rejected: AtomicU64,
     started: Instant,
     hashrate: Mutex<HashRateCounter>,
     sps: Mutex<DecayingAverage>,
@@ -18,6 +19,7 @@ impl Metrics {
         Self {
             hashes: AtomicU64::new(0),
             shares: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
             started: Instant::now(),
             hashrate: Mutex::new(HashRateCounter {
                 last_total: 0,
@@ -36,12 +38,20 @@ impl Metrics {
         self.sps.lock().record(1.0, Instant::now());
     }
 
+    pub(crate) fn add_rejected_share(&self) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn total_hashes(&self) -> u64 {
         self.hashes.load(Ordering::Relaxed)
     }
 
     pub(crate) fn total_shares(&self) -> u64 {
         self.shares.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn total_rejected_shares(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 
     pub(crate) fn uptime(&self) -> Duration {
@@ -66,10 +76,11 @@ impl Metrics {
 impl StatusLine for Metrics {
     fn status_line(&self) -> String {
         format!(
-            "hashrate={:.2}  shares={} ({:.2}/s)  uptime={}s",
+            "hashrate={:.2}  shares={} ({:.2}/s)  rejected={}  uptime={}s",
             self.hashrate(),
             self.total_shares(),
             self.sps(),
+            self.total_rejected_shares(),
             self.uptime().as_secs()
         )
     }
@@ -84,6 +95,7 @@ mod tests {
         let metrics = Metrics::new();
         assert_eq!(metrics.total_hashes(), 0);
         assert_eq!(metrics.total_shares(), 0);
+        assert_eq!(metrics.total_rejected_shares(), 0);
     }
 
     #[test]
@@ -99,7 +111,9 @@ mod tests {
         let metrics = Metrics::new();
         metrics.add_share();
         metrics.add_share();
+        metrics.add_rejected_share();
         assert_eq!(metrics.total_shares(), 2);
+        assert_eq!(metrics.total_rejected_shares(), 1);
     }
 
     #[test]
@@ -156,12 +170,14 @@ mod tests {
         let metrics = Metrics::new();
         metrics.add_hashes(1000);
         metrics.add_share();
+        metrics.add_rejected_share();
 
         let line = metrics.status_line();
         assert!(line.contains("hashrate="), "missing hashrate: {line}");
         assert!(line.contains("H/s"), "missing H/s unit: {line}");
         assert!(line.contains("shares=1"), "missing shares: {line}");
         assert!(line.contains("/s)"), "missing sps: {line}");
+        assert!(line.contains("rejected=1"), "missing rejected: {line}");
         assert!(line.contains("uptime="), "missing uptime: {line}");
     }
 
@@ -174,6 +190,7 @@ mod tests {
             line.contains("hashrate=")
                 && line.contains("shares=0")
                 && line.contains("/s)")
+                && line.contains("rejected=0")
                 && line.contains("uptime="),
             "unexpected format: {line}"
         );
