@@ -9,7 +9,7 @@ use {
     },
     bitcoin::bip32::{ChildNumber, DerivationPath, Xpriv},
     miniscript::{
-        Descriptor,
+        Descriptor, DescriptorPublicKey,
         descriptor::{DescriptorSecretKey, DescriptorXKey, KeyMap, Wildcard},
     },
     rand::RngCore,
@@ -228,8 +228,8 @@ impl Wallet {
     }
 
     fn load_inner(settings: &Settings, store: &Store) -> Result<bdk_wallet::Wallet> {
-        let descriptor = settings.descriptor();
-        let change_descriptor = settings.change_descriptor();
+        let (descriptor, change_descriptor) =
+            resolve_descriptors(settings.descriptor(), settings.change_descriptor())?;
         let network = settings.chain().network();
         let changeset = store.read_wallet_changeset()?;
 
@@ -237,26 +237,26 @@ impl Wallet {
             let descriptor = descriptor.context("descriptor required for fresh wallet")?;
 
             if let Some(change_descriptor) = change_descriptor {
-                bdk_wallet::Wallet::create(descriptor.to_owned(), change_descriptor.to_owned())
+                bdk_wallet::Wallet::create(descriptor, change_descriptor)
             } else {
-                bdk_wallet::Wallet::create_single(descriptor.to_owned())
+                bdk_wallet::Wallet::create_single(descriptor)
             }
             .network(network)
             .create_wallet_no_persist()
             .context("failed to create wallet")?
         } else {
             let mut params = bdk_wallet::Wallet::load().check_network(network);
+            let has_descriptors = descriptor.is_some() || change_descriptor.is_some();
 
             if let Some(descriptor) = descriptor {
-                params = params.descriptor(KeychainKind::External, Some(descriptor.to_owned()));
+                params = params.descriptor(KeychainKind::External, Some(descriptor));
             }
 
             if let Some(change_descriptor) = change_descriptor {
-                params =
-                    params.descriptor(KeychainKind::Internal, Some(change_descriptor.to_owned()));
+                params = params.descriptor(KeychainKind::Internal, Some(change_descriptor));
             }
 
-            if descriptor.is_some() || change_descriptor.is_some() {
+            if has_descriptors {
                 #[allow(deprecated)]
                 {
                     params = params.extract_keys();
@@ -798,6 +798,59 @@ impl Wallet {
     }
 }
 
+fn resolve_descriptors(
+    descriptor: Option<&str>,
+    change_descriptor: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let Some(raw) = descriptor else {
+        return Ok((None, change_descriptor.map(str::to_owned)));
+    };
+
+    let trimmed = raw.trim();
+    let secp = Secp256k1::new();
+    let (parsed, keymap) =
+        Descriptor::parse_descriptor(&secp, trimmed).context("failed to parse descriptor")?;
+
+    if !parsed.is_multipath() {
+        return Ok((
+            Some(trimmed.to_owned()),
+            change_descriptor.map(str::to_owned),
+        ));
+    }
+
+    ensure!(
+        change_descriptor.is_none(),
+        "multipath descriptor already includes a change path"
+    );
+
+    let mut single_keymap = KeyMap::new();
+    for (_, sk) in keymap {
+        for single_sk in sk.into_single_keys() {
+            single_keymap
+                .insert(&secp, single_sk)
+                .map_err(|err| anyhow!("{err}"))?;
+        }
+    }
+
+    let singles = parsed
+        .into_single_descriptors()
+        .context("failed to expand multipath descriptor")?;
+    ensure!(
+        singles.len() == 2,
+        "multipath descriptor must contain exactly 2 paths (receive and change)"
+    );
+
+    let format = |desc: &Descriptor<DescriptorPublicKey>| {
+        if single_keymap.is_empty() {
+            desc.to_string()
+        } else {
+            desc.to_string_with_secret(&single_keymap)
+        }
+    };
+
+    Ok((Some(format(&singles[0])), Some(format(&singles[1]))))
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, crate::router::testkit::*};
@@ -820,6 +873,43 @@ mod tests {
 
         assert_eq!(descriptor_a, descriptor_b);
         assert_eq!(change_descriptor_a, change_descriptor_b);
+    }
+
+    #[test]
+    fn resolve_descriptors_splits_sparrow_multipath_public_and_private() {
+        let sparrow_pub = "tr([dea3fb4a/86h/1h/0h]tpubDDdkePXQTJwy87o4uco352CG21yjnUkwXXe3GSTgHKwPYKR6zxQm2qM19JpMf4WYWiNMPJ8QyzfBxqoNdgdxJxZWaxkZ9at6wmCXBFpU1Ut/<0;1>/*)#mwg03vcd";
+        let (ext, int) = resolve_descriptors(Some(sparrow_pub), None).unwrap();
+        let ext = ext.unwrap();
+        let int = int.unwrap();
+        assert!(ext.contains("/0/*"));
+        assert!(int.contains("/1/*"));
+        assert!(ext.contains("tpubDDdkePXQ"));
+        assert!(int.contains("tpubDDdkePXQ"));
+
+        let wallet = bdk_wallet::Wallet::create(ext, int)
+            .network(Network::Signet)
+            .create_wallet_no_persist()
+            .unwrap();
+        assert_ne!(
+            wallet.peek_address(KeychainKind::External, 0).address,
+            wallet.peek_address(KeychainKind::Internal, 0).address
+        );
+
+        let sparrow_priv = "tr([dea3fb4a/86h/1h/0h]tprv8gwiVyVAJwGJEemH1y8SfcY9SzTod9a2xE3FyvRNs48zhqALNZbArLj8yBXjo6NGFrzW3Qe8UMJQa77MqkVst45iuxTfw1mtocfRGBewmxo/<0;1>/*)";
+        let (ext_priv, int_priv) = resolve_descriptors(Some(sparrow_priv), None).unwrap();
+        let ext_priv = ext_priv.unwrap();
+        let int_priv = int_priv.unwrap();
+        assert!(ext_priv.contains("tprv8gwiVyVA"));
+        assert!(int_priv.contains("tprv8gwiVyVA"));
+        assert!(ext_priv.contains("/0/*"));
+        assert!(int_priv.contains("/1/*"));
+
+        assert!(resolve_descriptors(Some(sparrow_pub), Some(&ext_priv)).is_err());
+
+        let single = "tr([dea3fb4a/86'/1'/0']tprv8gwiVyVAJwGJEemH1y8SfcY9SzTod9a2xE3FyvRNs48zhqALNZbArLj8yBXjo6NGFrzW3Qe8UMJQa77MqkVst45iuxTfw1mtocfRGBewmxo/0/*)#atez75tt";
+        let (single_ext, single_int) = resolve_descriptors(Some(single), None).unwrap();
+        assert_eq!(single_ext.as_deref(), Some(single));
+        assert_eq!(single_int, None);
     }
 
     #[test]
