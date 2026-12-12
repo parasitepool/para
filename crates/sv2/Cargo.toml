@@ -28,10 +28,11 @@ client = [
 bitcoin.workspace = true
 bitflags = "2"
 bytes = { version = "1", optional = true }
-chacha20poly1305 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
 derive_more = { workspace = true, features = ["from"] }
 futures = { workspace = true, optional = true }
 rand.workspace = true
+secp256k1 = { version = "0.29.100", default-features = false }
 snafu.workspace = true
 tokio = { workspace = true, features = ["io-util"], optional = true }
 tokio-util = { workspace = true, features = ["codec"], optional = true }

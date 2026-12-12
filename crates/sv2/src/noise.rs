@@ -5,11 +5,11 @@ use {
         hashes::{hmac, sha256},
         secp256k1::{
             self, All, Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey,
-            ellswift::{ElligatorSwift, ElligatorSwiftParty},
+            ellswift::{ElligatorSwift, Party},
             schnorr::Signature,
         },
     },
-    chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce, Tag, aead::AeadInPlace},
+    chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce},
     rand::RngCore,
     std::time::{SystemTime, UNIX_EPOCH},
     zeroize::Zeroize,
@@ -240,7 +240,7 @@ struct TransportCipher {
 
 impl TransportCipher {
     fn from_key(mut key_bytes: [u8; 32]) -> Self {
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        let cipher = ChaCha20Poly1305::new((&key_bytes).into());
         key_bytes.zeroize();
         Self { cipher, nonce: 0 }
     }
@@ -252,7 +252,7 @@ impl TransportCipher {
     fn noise_nonce(n: u64) -> Nonce {
         let mut bytes = [0u8; 12];
         bytes[4..12].copy_from_slice(&n.to_le_bytes());
-        *Nonce::from_slice(&bytes)
+        Nonce::from(bytes)
     }
 
     fn encrypt_detached(&mut self, ad: &[u8], data: &mut [u8]) -> Result<[u8; AEAD_MAC_LEN]> {
@@ -262,7 +262,7 @@ impl TransportCipher {
         let nonce = Self::noise_nonce(self.nonce);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(&nonce, ad, data)
+            .encrypt_inout_detached(&nonce, ad, data.into())
             .map_err(|_| Error::Aead)?;
         self.nonce += 1;
         Ok(tag.into())
@@ -274,7 +274,7 @@ impl TransportCipher {
         }
         let nonce = Self::noise_nonce(self.nonce);
         self.cipher
-            .decrypt_in_place_detached(&nonce, ad, data, Tag::from_slice(tag))
+            .decrypt_inout_detached(&nonce, ad, data.into(), tag.into())
             .map_err(|_| Error::Aead)?;
         self.nonce += 1;
         Ok(())
@@ -368,12 +368,12 @@ fn ellswift_ecdh(
     our_kp: &Keypair,
     our_ell: ElligatorSwift,
     their_ell: ElligatorSwift,
-    party: ElligatorSwiftParty,
+    party: Party,
 ) -> [u8; 32] {
     let mut sk = our_kp.secret_key();
     let (ell_a, ell_b) = match party {
-        ElligatorSwiftParty::A => (our_ell, their_ell),
-        ElligatorSwiftParty::B => (their_ell, our_ell),
+        Party::Initiator => (our_ell, their_ell),
+        Party::Responder => (their_ell, our_ell),
     };
     let shared = ElligatorSwift::shared_secret(ell_a, ell_b, sk, party, None).to_secret_bytes();
     sk.non_secure_erase();
@@ -436,12 +436,7 @@ impl Initiator {
         let re_ellswift = ElligatorSwift::from_array(re_bytes);
         self.hs.mix_hash(&re_bytes);
 
-        let mut ee = ellswift_ecdh(
-            &self.e,
-            self.e_ellswift,
-            re_ellswift,
-            ElligatorSwiftParty::A,
-        );
+        let mut ee = ellswift_ecdh(&self.e, self.e_ellswift, re_ellswift, Party::Initiator);
         self.hs.mix_key(&ee);
         ee.zeroize();
 
@@ -451,12 +446,7 @@ impl Initiator {
             .decrypt_and_hash::<ELLSWIFT_LEN>(&act2[ELLSWIFT_LEN..enc_s_end])?;
         let rs_ellswift = ElligatorSwift::from_array(rs_bytes);
 
-        let mut es = ellswift_ecdh(
-            &self.e,
-            self.e_ellswift,
-            rs_ellswift,
-            ElligatorSwiftParty::A,
-        );
+        let mut es = ellswift_ecdh(&self.e, self.e_ellswift, rs_ellswift, Party::Initiator);
         self.hs.mix_key(&es);
         es.zeroize();
 
@@ -550,12 +540,7 @@ impl Responder {
         out[0..ELLSWIFT_LEN].copy_from_slice(&e_bytes);
         self.hs.mix_hash(&e_bytes);
 
-        let mut ee = ellswift_ecdh(
-            &self.e,
-            self.e_ellswift,
-            re_ellswift,
-            ElligatorSwiftParty::B,
-        );
+        let mut ee = ellswift_ecdh(&self.e, self.e_ellswift, re_ellswift, Party::Responder);
         self.hs.mix_key(&ee);
         ee.zeroize();
 
@@ -565,12 +550,7 @@ impl Responder {
             &mut out[ELLSWIFT_LEN..enc_s_end],
         )?;
 
-        let mut es = ellswift_ecdh(
-            &self.s,
-            self.s_ellswift,
-            re_ellswift,
-            ElligatorSwiftParty::B,
-        );
+        let mut es = ellswift_ecdh(&self.s, self.s_ellswift, re_ellswift, Party::Responder);
         self.hs.mix_key(&es);
         es.zeroize();
 
@@ -1045,11 +1025,11 @@ mod tests {
         let a_ell = generate_ellswift(&a);
         let b_ell = generate_ellswift(&b);
 
-        let s_init = ellswift_ecdh(&a, a_ell, b_ell, ElligatorSwiftParty::A);
-        let s_resp = ellswift_ecdh(&b, b_ell, a_ell, ElligatorSwiftParty::B);
+        let s_init = ellswift_ecdh(&a, a_ell, b_ell, Party::Initiator);
+        let s_resp = ellswift_ecdh(&b, b_ell, a_ell, Party::Responder);
         assert_eq!(s_init, s_resp);
 
-        let s_swapped = ellswift_ecdh(&a, a_ell, b_ell, ElligatorSwiftParty::B);
+        let s_swapped = ellswift_ecdh(&a, a_ell, b_ell, Party::Responder);
         assert_ne!(s_init, s_swapped);
     }
 
