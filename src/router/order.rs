@@ -157,6 +157,7 @@ pub struct Order {
     pub(crate) id: u32,
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) terms: Option<Terms>,
+    pub(crate) referrer: Option<Referrer>,
     pub(crate) upstream: Mutex<Option<Arc<Upstream>>>,
     pub(crate) allocator: OnceLock<Arc<EnonceAllocator>>,
     pub(crate) lifecycle: Mutex<Lifecycle>,
@@ -171,6 +172,7 @@ impl Order {
         id: u32,
         upstream_target: UpstreamTarget,
         terms: Option<Terms>,
+        referrer: Option<Referrer>,
         cancel: CancellationToken,
         metatron: Arc<Metatron>,
     ) -> Arc<Self> {
@@ -180,6 +182,7 @@ impl Order {
             id,
             upstream_target,
             terms,
+            referrer,
             upstream: Mutex::new(None),
             allocator: OnceLock::new(),
             lifecycle: Mutex::new(Lifecycle {
@@ -215,6 +218,7 @@ impl Order {
                     outpoint: payment.outpoint,
                     tap_id: payment.tap_id,
                 }),
+            referrer: self.referrer().map(str::to_string),
             created_at_secs: epoch::instant_to_epoch_secs(self.created_at, now),
             stats: self.stats().to_entry(now),
         }
@@ -259,6 +263,7 @@ impl Order {
             id,
             upstream_target: order_entry.upstream_target,
             terms,
+            referrer: order_entry.referrer.map(Referrer::from_raw),
             upstream: Mutex::new(None),
             allocator: OnceLock::new(),
             lifecycle: Mutex::new(Lifecycle {
@@ -423,6 +428,10 @@ impl Order {
 
     pub(crate) fn bucket(&self) -> Option<Bucket> {
         self.terms.as_ref().map(|terms| terms.bucket)
+    }
+
+    pub(crate) fn referrer(&self) -> Option<&str> {
+        self.referrer.as_ref().map(Referrer::as_str)
     }
 
     pub(crate) fn hash_price(&self) -> Option<HashPrice> {
@@ -766,6 +775,7 @@ mod tests {
                 .parse()
                 .unwrap(),
             terms,
+            None,
             CancellationToken::new(),
             metatron.clone(),
         )
@@ -1416,6 +1426,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(restored.target_hashrate(), Some(HashRate::from_hps(50.0)));
+    }
+
+    #[test]
+    fn to_entry_round_trip_preserves_referrer() {
+        let (metatron, _dir) = Metatron::test();
+        let metatron = Arc::new(metatron);
+        let order = Order::new(
+            0,
+            "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.worker@bar:3333"
+                .parse()
+                .unwrap(),
+            None,
+            Referrer::parse("foo").unwrap(),
+            CancellationToken::new(),
+            metatron.clone(),
+        );
+        let entry = order.to_entry();
+        assert_eq!(entry.referrer.as_deref(), Some("foo"));
+
+        let restored = Order::restore(
+            0,
+            entry,
+            Network::Testnet,
+            CancellationToken::new(),
+            metatron,
+        )
+        .unwrap();
+
+        assert_eq!(restored.referrer(), Some("foo"));
     }
 
     #[test]

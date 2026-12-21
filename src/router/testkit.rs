@@ -272,6 +272,7 @@ pub(crate) fn add_test_bucket_order(router: &Arc<Router>) -> Arc<Order> {
             hash_days(1e18),
             None,
             router.hash_price(),
+            None,
         )
         .unwrap()
 }
@@ -316,6 +317,7 @@ pub(crate) fn test_bucket_order(
             .parse()
             .unwrap(),
         terms,
+        None,
         CancellationToken::new(),
         metatron.clone(),
     );
@@ -349,6 +351,7 @@ pub(crate) fn test_order_with_payment(
                 hash_rate: None,
             },
         }),
+        None,
         CancellationToken::new(),
         metatron.clone(),
     );
@@ -427,6 +430,7 @@ pub(crate) fn funded_bucket_order(
                 hash_rate: None,
             },
         }),
+        None,
         CancellationToken::new(),
         metatron.clone(),
     );

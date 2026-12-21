@@ -422,6 +422,7 @@ mod tests {
                 outpoint: None,
                 tap_id: None,
             }),
+            referrer: None,
             created_at_secs: crate::epoch::instant_to_epoch_secs(now, now),
             stats: stats.to_entry(now),
         }
@@ -722,6 +723,7 @@ mod tests {
                 .parse::<Address<NetworkUnchecked>>()
                 .unwrap(),
             derivation_index: 5,
+            referrer: None,
             created_at_secs: crate::epoch::instant_to_epoch_secs(now, now),
             created_at_height: 42,
             processed_outpoints: BTreeMap::new(),

@@ -478,6 +478,7 @@ mod tests {
                 .parse()
                 .unwrap(),
             terms,
+            None,
             CancellationToken::new(),
             metatron.clone(),
         );

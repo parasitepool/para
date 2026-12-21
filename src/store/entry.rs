@@ -7,6 +7,8 @@ pub(crate) struct OrderEntry {
     pub(crate) review: Review,
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) bucket: Option<BucketEntry>,
+    #[serde(default)]
+    pub(crate) referrer: Option<String>,
     pub(crate) created_at_secs: f64,
     pub(crate) stats: StatsEntry,
 }
@@ -31,6 +33,8 @@ pub(crate) struct TapEntry {
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) address: Address<NetworkUnchecked>,
     pub(crate) derivation_index: u32,
+    #[serde(default)]
+    pub(crate) referrer: Option<String>,
     pub(crate) created_at_secs: f64,
     pub(crate) created_at_height: u32,
     #[serde(default)]
@@ -113,6 +117,7 @@ mod tests {
                 outpoint: None,
                 tap_id: None,
             }),
+            referrer: Some("foo".into()),
             created_at_secs: instant_to_epoch_secs(now, now),
             stats: test_stats(now).to_entry(now),
         };
@@ -123,12 +128,13 @@ mod tests {
 
         assert_eq!(decoded.status, OrderStatus::Active);
         assert_eq!(decoded.bucket.unwrap().derivation_index, 9);
+        assert_eq!(decoded.referrer.as_deref(), Some("foo"));
         assert_eq!(decoded.stats.accepted_shares, 1);
         assert_eq!(decoded.stats.rejected_shares, 1);
     }
 
     #[test]
-    fn order_entry_decodes_legacy_record_without_review() {
+    fn order_entry_decodes_legacy_record_without_review_or_referrer() {
         #[derive(Serialize)]
         struct Legacy {
             status: OrderStatus,
@@ -155,6 +161,7 @@ mod tests {
 
         assert_eq!(decoded.status, OrderStatus::Expired);
         assert_eq!(decoded.review, Review::Clean);
+        assert_eq!(decoded.referrer, None);
     }
 
     #[test]
@@ -200,6 +207,7 @@ mod tests {
                 .unwrap(),
             address: test_address(),
             derivation_index: 4,
+            referrer: Some("bar".into()),
             created_at_secs: instant_to_epoch_secs(now, now),
             created_at_height: 55,
             processed_outpoints: BTreeMap::from([(outpoint, 12)]),
@@ -211,8 +219,44 @@ mod tests {
 
         assert_eq!(decoded.status, TapStatus::Active);
         assert_eq!(decoded.derivation_index, 4);
+        assert_eq!(decoded.referrer.as_deref(), Some("bar"));
         assert_eq!(decoded.created_at_height, 55);
         assert_eq!(decoded.processed_outpoints.get(&outpoint), Some(&12));
+    }
+
+    #[test]
+    fn tap_entry_decodes_legacy_record_without_referrer() {
+        #[derive(Serialize)]
+        struct Legacy {
+            status: TapStatus,
+            upstream_target: UpstreamTarget,
+            address: Address<NetworkUnchecked>,
+            derivation_index: u32,
+            created_at_secs: f64,
+            created_at_height: u32,
+            processed_outpoints: BTreeMap<OutPoint, u32>,
+        }
+
+        let now = Instant::now();
+        let legacy = Legacy {
+            status: TapStatus::Active,
+            upstream_target: "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
+                .parse()
+                .unwrap(),
+            address: test_address(),
+            derivation_index: 4,
+            created_at_secs: instant_to_epoch_secs(now, now),
+            created_at_height: 55,
+            processed_outpoints: BTreeMap::new(),
+        };
+
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&legacy, &mut bytes).unwrap();
+        let decoded: TapEntry = ciborium::from_reader(bytes.as_slice()).unwrap();
+
+        assert_eq!(decoded.status, TapStatus::Active);
+        assert_eq!(decoded.derivation_index, 4);
+        assert_eq!(decoded.referrer, None);
     }
 
     #[test]

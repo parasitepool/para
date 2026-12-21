@@ -111,6 +111,7 @@ async fn add_order(
             hash_days,
             hash_price,
             hash_rate: None,
+            referrer: None,
         })
         .await
         .unwrap();
@@ -628,6 +629,7 @@ async fn add_order_with_zero_hashdays_rejected() {
             hash_days: HashDays::new(0.0).unwrap(),
             hash_price: current_hash_price(&router).await,
             hash_rate: None,
+            referrer: None,
         })
         .await
         .unwrap();
@@ -652,6 +654,7 @@ async fn add_order_price_overflow_rejected() {
             hash_days: HashDays::new(f64::MAX).unwrap(),
             hash_price: HashPrice::from_sats(u64::MAX),
             hash_rate: None,
+            referrer: None,
         })
         .await
         .unwrap();
@@ -676,6 +679,7 @@ async fn add_order_rejects_price_below_minimum() {
             hash_days: HashDays::new(2e5).unwrap(),
             hash_price: HashPrice::from_sats(0),
             hash_rate: None,
+            referrer: None,
         })
         .await
         .unwrap();
@@ -705,6 +709,7 @@ async fn add_order_rejects_price_below_minimum() {
             hash_days: HashDays::new(1e-10).unwrap(),
             hash_price,
             hash_rate: None,
+            referrer: None,
         })
         .await
         .unwrap();
@@ -776,6 +781,7 @@ async fn order_hash_rate_is_bounded_and_survives_restart() {
         hash_days: HashDays::new(1e5).unwrap(),
         hash_price,
         hash_rate: Some(HashRate::from_hps(hash_rate)),
+        referrer: None,
     };
 
     for hash_rate in [0.0, 25e5] {
@@ -951,6 +957,7 @@ async fn orders() {
             upstream_target: format!("{username}@127.0.0.1:1").parse().unwrap(),
             hash_price,
             hash_rate: None,
+            referrer: None,
         })
         .await
         .unwrap();
@@ -1975,6 +1982,7 @@ async fn tap_spawns_orders_survives_restart_and_refunds_after_cancel() {
             upstream_target: format!("{username}@{}", pool.stratum_endpoint())
                 .parse()
                 .unwrap(),
+            referrer: None,
         })
         .await
         .unwrap();

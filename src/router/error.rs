@@ -57,4 +57,8 @@ pub(crate) enum RouterError {
     InvalidRefundDestination { id: u32 },
     #[snafu(display("refund construction failed: {error:#}"))]
     RefundConstruction { error: anyhow::Error },
+    #[snafu(display("referrer exceeds maximum length of {max} bytes"))]
+    ReferrerTooLong { max: usize },
+    #[snafu(display("referrer must contain only ASCII letters, digits, hyphens, and underscores"))]
+    InvalidReferrer,
 }

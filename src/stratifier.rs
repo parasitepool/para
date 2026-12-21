@@ -1353,6 +1353,7 @@ mod tests {
                 0,
                 format!("{}@foo:3333", client.username()).parse().unwrap(),
                 None,
+                None,
                 cancel.clone(),
                 metatron.clone(),
             );

@@ -59,7 +59,9 @@ impl From<RouterError> for ServerError {
             | RouterError::HashPriceOverflow
             | RouterError::BelowDustLimit { .. }
             | RouterError::NotABucketOrder { .. }
-            | RouterError::InvalidRefundDestination { .. } => Self::BadRequest(error.to_string()),
+            | RouterError::InvalidRefundDestination { .. }
+            | RouterError::ReferrerTooLong { .. }
+            | RouterError::InvalidReferrer => Self::BadRequest(error.to_string()),
             RouterError::HashPriceBelowMinimum { .. }
             | RouterError::InsufficientCapacity { .. }
             | RouterError::NoUnspentFunds { .. }

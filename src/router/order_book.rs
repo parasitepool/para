@@ -734,6 +734,7 @@ mod tests {
                 .parse()
                 .unwrap(),
             None,
+            None,
             CancellationToken::new(),
             router.metatron.clone(),
         );
@@ -1531,7 +1532,7 @@ mod tests {
         let (router, wallet) = regtest_wallet_router(&directory);
         wallet.mark_synced();
 
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router.add_tap(test_upstream_target(), None).unwrap();
         let tx =
             wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(5_000), 1);
         let outpoint = OutPoint {
@@ -1632,7 +1633,7 @@ mod tests {
         let wallet = router.wallet.clone().unwrap();
         wallet.mark_synced();
 
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router.add_tap(test_upstream_target(), None).unwrap();
 
         let dust = wallet.dust_limit() - Amount::from_sat(1);
         let dust_tx = wallet.test_receive_unconfirmed_with_salt(&tap.address, dust, 1);

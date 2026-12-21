@@ -41,6 +41,8 @@ pub struct OrderRequest {
     pub hash_days: HashDays,
     pub hash_price: HashPrice,
     pub hash_rate: Option<HashRate>,
+    #[serde(default)]
+    pub referrer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +67,8 @@ impl OrderResponse {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct TapRequest {
     pub upstream_target: UpstreamTarget,
+    #[serde(default)]
+    pub referrer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,6 +96,8 @@ pub struct TapSummary {
     pub username: String,
     pub payment_address: Address<NetworkUnchecked>,
     pub order_count: usize,
+    #[serde(default)]
+    pub referrer: Option<String>,
 }
 
 impl TapSummary {
@@ -103,6 +109,7 @@ impl TapSummary {
             username: tap.upstream_target.username().to_string(),
             payment_address: tap.address.as_unchecked().clone(),
             order_count: tap.order_count(),
+            referrer: tap.referrer().map(str::to_string),
         }
     }
 }
@@ -116,6 +123,8 @@ pub struct TapDetail {
     pub created_at: u64,
     pub created_at_height: u32,
     pub orders: Vec<u32>,
+    #[serde(default)]
+    pub referrer: Option<String>,
 }
 
 impl TapDetail {
@@ -128,6 +137,7 @@ impl TapDetail {
             created_at: epoch::instant_to_epoch_secs(tap.created_at, now) as u64,
             created_at_height: tap.created_at_height,
             orders: tap.order_ids(),
+            referrer: tap.referrer().map(str::to_string),
         }
     }
 }
@@ -145,6 +155,8 @@ pub struct OrderSummary {
     pub delivered_hash_days: HashDays,
     pub best_share: Option<Difficulty>,
     pub tap_id: Option<u32>,
+    #[serde(default)]
+    pub referrer: Option<String>,
 }
 
 impl OrderSummary {
@@ -162,6 +174,7 @@ impl OrderSummary {
             delivered_hash_days: stats.delivered_work().to_hash_days(),
             best_share: stats.best_share,
             tap_id: order.payment().and_then(|payment| payment.tap_id),
+            referrer: order.referrer().map(str::to_string),
         }
     }
 
@@ -182,6 +195,7 @@ impl OrderSummary {
             delivered_hash_days: stats.delivered_work().to_hash_days(),
             best_share: stats.best_share,
             tap_id: entry.bucket.as_ref().and_then(|bucket| bucket.tap_id),
+            referrer: entry.referrer.clone(),
         })
     }
 }
@@ -200,6 +214,8 @@ pub struct OrderDetail {
     pub payment_address: Option<Address<NetworkUnchecked>>,
     pub payment_amount: Option<Amount>,
     pub tap_id: Option<u32>,
+    #[serde(default)]
+    pub referrer: Option<String>,
     pub txids: Vec<Txid>,
     pub created_at: u64,
     pub created_at_height: Option<u32>,
@@ -239,6 +255,7 @@ impl OrderDetail {
             payment_address: payment.map(|payment| payment.address.as_unchecked().clone()),
             payment_amount: payment.map(|payment| payment.amount),
             tap_id: payment.and_then(|payment| payment.tap_id),
+            referrer: order.referrer().map(str::to_string),
             txids,
             created_at: epoch::instant_to_epoch_secs(order.created_at, now) as u64,
             created_at_height: payment.map(|payment| payment.created_at_height),
@@ -277,6 +294,7 @@ impl OrderDetail {
             payment_address: bucket.map(|bucket| bucket.address.clone()),
             payment_amount: bucket.map(|bucket| Amount::from_sat(bucket.amount_sat)),
             tap_id: bucket.and_then(|bucket| bucket.tap_id),
+            referrer: entry.referrer.clone(),
             txids,
             created_at: entry.created_at_secs as u64,
             created_at_height: bucket.map(|bucket| bucket.created_at_height),
@@ -417,6 +435,11 @@ async fn add_order(
     State(router): State<Arc<Router>>,
     Json(request): Json<OrderRequest>,
 ) -> ServerResult<Response> {
+    let referrer = request
+        .referrer
+        .as_deref()
+        .map_or(Ok(None), Referrer::parse)?;
+
     let order = router
         .blocking(move |router| {
             router.add_bucket_order(
@@ -424,6 +447,7 @@ async fn add_order(
                 request.hash_days,
                 request.hash_rate,
                 request.hash_price,
+                referrer,
             )
         })
         .await??;
@@ -446,8 +470,13 @@ async fn add_tap(
     State(router): State<Arc<Router>>,
     Json(request): Json<TapRequest>,
 ) -> ServerResult<Response> {
+    let referrer = request
+        .referrer
+        .as_deref()
+        .map_or(Ok(None), Referrer::parse)?;
+
     let tap = router
-        .blocking(move |router| router.add_tap(request.upstream_target))
+        .blocking(move |router| router.add_tap(request.upstream_target, referrer))
         .await??;
 
     Ok((
@@ -475,6 +504,7 @@ async fn tap_detail(
 struct ListQuery {
     search: Option<String>,
     address: Option<Address<NetworkUnchecked>>,
+    referrer: Option<Referrer>,
     cursor: Option<u32>,
     limit: Option<usize>,
 }
@@ -492,6 +522,9 @@ impl ListQuery {
                 })?);
             }
             "address" => self.address = None,
+            "referrer" => {
+                self.referrer = Referrer::parse(value)?;
+            }
             "cursor" if !value.trim().is_empty() => {
                 self.cursor = Some(value.parse().map_err(|err| {
                     ServerError::BadRequest(format!("invalid cursor `{value}`: {err}"))
@@ -513,9 +546,16 @@ impl ListQuery {
         id: u32,
         upstream_target: &UpstreamTarget,
         payment_address: Option<&Address<NetworkUnchecked>>,
+        referrer: Option<&str>,
     ) -> bool {
         if let Some(address) = &self.address
             && !matches_address(upstream_target, payment_address, address)
+        {
+            return false;
+        }
+
+        if let Some(expected) = &self.referrer
+            && referrer != Some(expected.as_str())
         {
             return false;
         }
@@ -564,6 +604,7 @@ impl TapsQuery {
             tap.id,
             &tap.upstream_target,
             Some(tap.address.as_unchecked()),
+            tap.referrer(),
         )
     }
 }
@@ -721,8 +762,12 @@ impl OrdersQuery {
             .payment()
             .map(|payment| payment.address.as_unchecked());
 
-        self.list
-            .matches(order.id, &order.upstream_target, payment_address)
+        self.list.matches(
+            order.id,
+            &order.upstream_target,
+            payment_address,
+            order.referrer(),
+        )
     }
 
     fn matches_entry(&self, id: u32, entry: &entry::OrderEntry) -> bool {
@@ -751,8 +796,12 @@ impl OrdersQuery {
 
         let payment_address = entry.bucket.as_ref().map(|bucket| &bucket.address);
 
-        self.list
-            .matches(id, &entry.upstream_target, payment_address)
+        self.list.matches(
+            id,
+            &entry.upstream_target,
+            payment_address,
+            entry.referrer.as_deref(),
+        )
     }
 }
 
@@ -1076,6 +1125,7 @@ mod tests {
                 outpoint: None,
                 tap_id: None,
             }),
+            referrer: None,
             created_at_secs: 1_700_000_000.0,
             stats: Stats::new().to_entry(Instant::now()),
         }
@@ -1114,9 +1164,11 @@ mod tests {
             false,
         );
         case(Some("tap_id=0"), false);
+        case(Some("referrer=foo"), false);
 
         let mut tapped = test_entry(OrderStatus::Expired);
         tapped.bucket.as_mut().unwrap().tap_id = Some(4);
+        tapped.referrer = Some("foo".into());
         assert!(
             OrdersQuery::parse(Some("tap_id=4"))
                 .ok()
@@ -1136,6 +1188,32 @@ mod tests {
                 .matches_entry(7, &tapped)
         );
         assert!(OrdersQuery::parse(Some("tap_id=foo")).is_err());
+
+        assert!(
+            OrdersQuery::parse(Some("referrer=foo"))
+                .ok()
+                .unwrap()
+                .matches_entry(7, &tapped)
+        );
+        assert!(
+            !OrdersQuery::parse(Some("referrer=bar"))
+                .ok()
+                .unwrap()
+                .matches_entry(7, &tapped)
+        );
+        assert!(
+            !OrdersQuery::parse(Some("referrer=FOO"))
+                .ok()
+                .unwrap()
+                .matches_entry(7, &tapped)
+        );
+        assert!(
+            OrdersQuery::parse(Some("referrer=bar&referrer="))
+                .ok()
+                .unwrap()
+                .matches_entry(7, &tapped)
+        );
+        assert!(OrdersQuery::parse(Some("referrer=foo.bar")).is_err());
     }
 
     #[test]
@@ -1357,6 +1435,7 @@ mod tests {
                     .parse()
                     .unwrap(),
                 None,
+                None,
                 CancellationToken::new(),
                 metatron.clone(),
             );
@@ -1394,6 +1473,7 @@ mod tests {
             State(router.router.clone()),
             Json(TapRequest {
                 upstream_target: test_upstream_target(),
+                referrer: None,
             }),
         )
         .await
@@ -1413,6 +1493,7 @@ mod tests {
             State(router.router.clone()),
             Json(TapRequest {
                 upstream_target: second_target,
+                referrer: None,
             }),
         )
         .await
@@ -1575,7 +1656,7 @@ mod tests {
 
         let router = test_router();
         router.wallet().unwrap().mark_synced();
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router.add_tap(test_upstream_target(), None).unwrap();
 
         #[track_caller]
         fn case(tap: &Tap, raw: Option<&str>, expected: bool) {
@@ -1604,11 +1685,20 @@ mod tests {
             Some("address=tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"),
             false,
         );
+        case(&tap, Some("referrer=foo"), false);
+
+        let referred_tap = router
+            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .unwrap();
+        case(&referred_tap, Some("referrer=foo"), true);
+        case(&referred_tap, Some("referrer=bar"), false);
+        case(&referred_tap, Some("referrer=bar&referrer="), true);
 
         for invalid in [
             "status=unknown",
             "cursor=foo",
             "address=not-an-address",
+            "referrer=foo.bar",
             "limit=foo",
         ] {
             assert!(
@@ -1637,13 +1727,11 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn tap_routes_enforce_api_and_admin_auth() {
-        use crate::router::testkit::*;
-
-        let router = test_router();
-        router.wallet().unwrap().mark_synced();
-
+    async fn spawn_test_server(
+        router: Arc<Router>,
+        api_token: Option<&str>,
+        admin_token: Option<&str>,
+    ) -> (String, JoinHandle<()>) {
         let bitcoin_client = Arc::new(
             BitcoindClient::new(
                 "http://127.0.0.1:1".into(),
@@ -1656,12 +1744,12 @@ mod tests {
         );
 
         let app = super::router(
-            router.router.clone(),
+            router,
             bitcoin_client,
             Chain::Regtest,
             logs::Logs::test(),
-            Some("api-token"),
-            Some("admin-token"),
+            api_token,
+            admin_token,
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1670,10 +1758,27 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tap_routes_enforce_api_and_admin_auth() {
+        use crate::router::testkit::*;
+
+        let router = test_router();
+        router.wallet().unwrap().mark_synced();
+
+        let (base, server) = spawn_test_server(
+            router.router.clone(),
+            Some("api-token"),
+            Some("admin-token"),
+        )
+        .await;
+
         let client = reqwest::Client::new();
-        let base = format!("http://{addr}");
         let body = TapRequest {
             upstream_target: test_upstream_target(),
+            referrer: None,
         };
 
         let unauth = client
@@ -1708,6 +1813,253 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_with_admin.status(), StatusCode::NO_CONTENT);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn referrer_api_lifecycle_and_filtering() {
+        use crate::router::testkit::*;
+
+        let router = test_router();
+        let wallet = router.wallet().unwrap();
+        wallet.mark_synced();
+        router.set_hash_value(HashValue::from_sats(100));
+        router.set_premium_percent(0.0);
+
+        let (base, server) =
+            spawn_test_server(router.router.clone(), Some("foo"), Some("bar")).await;
+
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("{base}{path}"))
+                .bearer_auth("foo")
+                .json(&body)
+                .send()
+        };
+        let get = |path: &str| {
+            client
+                .get(format!("{base}{path}"))
+                .bearer_auth("foo")
+                .send()
+        };
+
+        let upstream_target = test_upstream_target();
+        let hash_days = hash_days(1e18);
+        let hash_price = router.hash_price();
+
+        let order_body = |referrer: Option<serde_json::Value>| {
+            let mut body = json!({
+                "upstream_target": upstream_target,
+                "hash_days": hash_days,
+                "hash_price": hash_price,
+                "hash_rate": null,
+            });
+            if let Some(referrer) = referrer {
+                body["referrer"] = referrer;
+            }
+            body
+        };
+
+        let omitted_order = post("/api/router/order", order_body(None)).await.unwrap();
+        assert_eq!(omitted_order.status(), StatusCode::CREATED);
+        let omitted_order = omitted_order.json::<OrderResponse>().await.unwrap();
+
+        let null_order = post(
+            "/api/router/order",
+            order_body(Some(serde_json::Value::Null)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(null_order.status(), StatusCode::CREATED);
+        let null_order = null_order.json::<OrderResponse>().await.unwrap();
+
+        let referred_order = post("/api/router/order", order_body(Some(json!("  foo  "))))
+            .await
+            .unwrap();
+        assert_eq!(referred_order.status(), StatusCode::CREATED);
+        let referred_order = referred_order.json::<OrderResponse>().await.unwrap();
+
+        assert_eq!(
+            post("/api/router/order", order_body(Some(json!("foo.bar"))))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+        );
+
+        let omitted_tap = post(
+            "/api/router/tap",
+            json!({ "upstream_target": upstream_target }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(omitted_tap.status(), StatusCode::CREATED);
+        let omitted_tap = omitted_tap.json::<TapResponse>().await.unwrap();
+
+        let referred_tap = post(
+            "/api/router/tap",
+            json!({ "upstream_target": upstream_target, "referrer": "  bar  " }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(referred_tap.status(), StatusCode::CREATED);
+        let referred_tap = referred_tap.json::<TapResponse>().await.unwrap();
+
+        assert_eq!(
+            post(
+                "/api/router/tap",
+                json!({ "upstream_target": upstream_target, "referrer": "foo.bar" }),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::BAD_REQUEST,
+        );
+
+        for (path, expected) in [
+            (
+                format!("/api/router/order/{}", omitted_order.order_id),
+                serde_json::Value::Null,
+            ),
+            (
+                format!("/api/router/order/{}", null_order.order_id),
+                serde_json::Value::Null,
+            ),
+            (
+                format!("/api/router/order/{}", referred_order.order_id),
+                json!("foo"),
+            ),
+            (
+                format!("/api/router/tap/{}", omitted_tap.tap_id),
+                serde_json::Value::Null,
+            ),
+            (
+                format!("/api/router/tap/{}", referred_tap.tap_id),
+                json!("bar"),
+            ),
+        ] {
+            let detail: serde_json::Value = get(&path).await.unwrap().json().await.unwrap();
+            assert_eq!(detail["referrer"], expected, "path: {path}");
+        }
+
+        let tap_address = referred_tap.payment_address.assume_checked();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&tap_address, Amount::from_sat(5_000), 1);
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+        router.process_taps();
+
+        let tap_order_id = router.get_tap(referred_tap.tap_id).unwrap().order_ids()[0];
+        let live_tap_order: OrderDetail = get(&format!("/api/router/order/{tap_order_id}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(live_tap_order.referrer.as_deref(), Some("bar"));
+
+        router
+            .get_order(tap_order_id)
+            .unwrap()
+            .terminate(OrderStatus::Fulfilled);
+        router.persist().unwrap();
+        router.retire_orders();
+        assert!(router.get_order(tap_order_id).is_none());
+
+        let cold_tap_order: OrderDetail = get(&format!("/api/router/order/{tap_order_id}"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cold_tap_order.referrer.as_deref(), Some("bar"));
+
+        let taps: Vec<TapSummary> = get("/api/router/taps").await.unwrap().json().await.unwrap();
+        assert_eq!(
+            taps.iter()
+                .map(|tap| (tap.id, tap.referrer.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (referred_tap.tap_id, Some("bar")),
+                (omitted_tap.tap_id, None),
+            ],
+        );
+
+        let filtered_taps: Vec<TapSummary> = get("/api/router/taps?referrer=bar")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            filtered_taps.iter().map(|tap| tap.id).collect::<Vec<_>>(),
+            vec![referred_tap.tap_id],
+        );
+
+        let orders: Vec<OrderSummary> = get("/api/router/orders")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            orders
+                .iter()
+                .map(|order| (order.id, order.referrer.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                (tap_order_id, Some("bar")),
+                (referred_order.order_id, Some("foo")),
+                (null_order.order_id, None),
+                (omitted_order.order_id, None),
+            ],
+        );
+
+        for (query, expected_ids) in [
+            ("referrer=foo", vec![referred_order.order_id]),
+            ("referrer=bar", vec![tap_order_id]),
+        ] {
+            let filtered: Vec<OrderSummary> = get(&format!("/api/router/orders?{query}"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                filtered.iter().map(|order| order.id).collect::<Vec<_>>(),
+                expected_ids,
+                "query: {query}",
+            );
+
+            let count: serde_json::Value = get(&format!("/api/router/orders/count?{query}"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(count["count"], expected_ids.len(), "query: {query}");
+        }
+
+        let tap_count: serde_json::Value = get("/api/router/taps/count?referrer=bar")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tap_count["count"], 1);
+
+        for path in [
+            "/api/router/orders?referrer=foo.bar",
+            "/api/router/taps?referrer=foo.bar",
+        ] {
+            assert_eq!(
+                get(path).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "path: {path}",
+            );
+        }
 
         server.abort();
     }

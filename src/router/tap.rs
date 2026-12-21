@@ -17,6 +17,7 @@ pub struct Tap {
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) address: Address,
     pub(crate) derivation_index: u32,
+    pub(crate) referrer: Option<Referrer>,
     pub(crate) created_at: Instant,
     pub(crate) created_at_height: u32,
     state: Mutex<TapState>,
@@ -30,12 +31,14 @@ impl Tap {
         address: Address,
         derivation_index: u32,
         created_at_height: u32,
+        referrer: Option<Referrer>,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             upstream_target,
             address,
             derivation_index,
+            referrer,
             created_at: Instant::now(),
             created_at_height,
             state: Mutex::new(TapState {
@@ -44,6 +47,10 @@ impl Tap {
             }),
             persist_lock: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn referrer(&self) -> Option<&str> {
+        self.referrer.as_ref().map(Referrer::as_str)
     }
 
     fn build_entry(
@@ -58,6 +65,7 @@ impl Tap {
             upstream_target: self.upstream_target.clone(),
             address: self.address.as_unchecked().clone(),
             derivation_index: self.derivation_index,
+            referrer: self.referrer().map(str::to_string),
             created_at_secs: epoch::instant_to_epoch_secs(self.created_at, now),
             created_at_height: self.created_at_height,
             processed_outpoints,
@@ -84,6 +92,7 @@ impl Tap {
             upstream_target: tap_entry.upstream_target,
             address,
             derivation_index: tap_entry.derivation_index,
+            referrer: tap_entry.referrer.map(Referrer::from_raw),
             created_at: epoch::epoch_secs_to_instant(tap_entry.created_at_secs),
             created_at_height: tap_entry.created_at_height,
             state: Mutex::new(TapState {
@@ -323,6 +332,7 @@ mod tests {
             test_address(),
             id,
             10,
+            Referrer::parse("baz").unwrap(),
         )
     }
 
@@ -358,6 +368,7 @@ mod tests {
         assert_eq!(restored.id, 7);
         assert_eq!(restored.status(), TapStatus::Cancelled);
         assert_eq!(restored.derivation_index, 7);
+        assert_eq!(restored.referrer(), Some("baz"));
         assert_eq!(restored.created_at_height, 10);
         assert!(restored.is_processed(op));
         assert_eq!(restored.order_ids(), vec![42]);

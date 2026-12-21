@@ -23,6 +23,7 @@ pub(crate) mod greeter;
 pub mod order;
 pub(crate) mod order_book;
 pub(crate) mod price_feed;
+pub(crate) mod referrer;
 pub(crate) mod runner;
 pub mod tap;
 
@@ -357,6 +358,7 @@ impl Router {
             id,
             upstream_target,
             None,
+            None,
             self.cancel.child_token(),
             self.metatron.clone(),
         );
@@ -432,6 +434,7 @@ impl Router {
     pub(crate) fn add_tap(
         self: &Arc<Self>,
         upstream_target: UpstreamTarget,
+        referrer: Option<Referrer>,
     ) -> RouterResult<Arc<Tap>> {
         self.check_creation_rate_limit()?;
 
@@ -455,6 +458,7 @@ impl Router {
                     address_info.address,
                     address_info.index,
                     created_at_height,
+                    referrer,
                 );
 
                 metatron.persist_tap(id, &tap.to_entry(), wallet_delta)?;
@@ -527,6 +531,7 @@ impl Router {
                             order_id,
                             tap.upstream_target.clone(),
                             Some(terms),
+                            tap.referrer.clone(),
                             self.cancel.child_token(),
                             self.metatron.clone(),
                         );
@@ -575,6 +580,7 @@ impl Router {
         target: HashDays,
         hash_rate: Option<HashRate>,
         price: HashPrice,
+        referrer: Option<Referrer>,
     ) -> RouterResult<Arc<Order>> {
         self.check_creation_rate_limit()?;
 
@@ -630,7 +636,14 @@ impl Router {
                     bucket,
                 };
 
-                let order = Order::new(id, upstream_target, Some(terms), cancel, metatron.clone());
+                let order = Order::new(
+                    id,
+                    upstream_target,
+                    Some(terms),
+                    referrer,
+                    cancel,
+                    metatron.clone(),
+                );
 
                 metatron.persist_order(id, &order.to_entry(), wallet_delta)?;
 
@@ -1385,6 +1398,7 @@ mod tests {
                 hash_days(1.0),
                 None,
                 HashPrice::from_sats(1),
+                None,
             )
         };
 
@@ -1437,6 +1451,7 @@ mod tests {
             0,
             test_upstream_target(),
             None,
+            None,
             router.cancel.child_token(),
             router.metatron.clone(),
         );
@@ -1473,6 +1488,7 @@ mod tests {
                     hash_rate: None,
                 },
             }),
+            None,
             router.cancel.child_token(),
             router.metatron.clone(),
         );
@@ -1504,6 +1520,7 @@ mod tests {
                     hash_rate: None,
                 },
             }),
+            None,
             router.cancel.child_token(),
             router.metatron.clone(),
         );
@@ -1558,6 +1575,7 @@ mod tests {
                     hash_rate: None,
                 },
             }),
+            None,
             router.cancel.child_token(),
             router.metatron.clone(),
         );
@@ -1615,6 +1633,7 @@ mod tests {
         let kept_sink = Order::new(
             5,
             test_upstream_target(),
+            None,
             None,
             CancellationToken::new(),
             metatron.clone(),
@@ -1795,14 +1814,14 @@ mod tests {
         assert!(!wallet.is_synced());
 
         assert!(matches!(
-            router.add_bucket_order(target.clone(), hash_days(1e18), None, price),
+            router.add_bucket_order(target.clone(), hash_days(1e18), None, price, None),
             Err(RouterError::WalletSyncing),
         ));
 
         wallet.mark_synced();
 
         router
-            .add_bucket_order(target, hash_days(1e18), None, price)
+            .add_bucket_order(target, hash_days(1e18), None, price, None)
             .unwrap();
     }
 
@@ -1818,6 +1837,7 @@ mod tests {
                 hash_days(1e18),
                 hash_rate.map(HashRate::from_hps),
                 price,
+                None,
             )
         };
 
@@ -1853,7 +1873,8 @@ mod tests {
                 target.clone(),
                 hash_days(1e18),
                 None,
-                HashPrice::from_sats(102)
+                HashPrice::from_sats(102),
+                None,
             ),
             Err(RouterError::HashPriceBelowMinimum { .. }),
         ));
@@ -1864,6 +1885,7 @@ mod tests {
                 hash_days(1e18),
                 None,
                 HashPrice::from_sats(103),
+                None,
             )
             .unwrap();
 
@@ -1873,7 +1895,13 @@ mod tests {
         );
 
         router
-            .add_bucket_order(target, hash_days(1e18), None, HashPrice::from_sats(105))
+            .add_bucket_order(
+                target,
+                hash_days(1e18),
+                None,
+                HashPrice::from_sats(105),
+                None,
+            )
             .unwrap();
     }
 
@@ -1890,6 +1918,7 @@ mod tests {
                 hash_days(1e18),
                 None,
                 HashPrice::from_sats(206),
+                None,
             ),
             Err(RouterError::HashPriceBelowMinimum { .. }),
         ));
@@ -1900,6 +1929,7 @@ mod tests {
                 hash_days(1e18),
                 None,
                 HashPrice::from_sats(250),
+                None,
             )
             .unwrap();
 
@@ -2066,7 +2096,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            router.add_bucket_order(target, hash_days(1.0), None, router.hash_price(),),
+            router.add_bucket_order(target, hash_days(1.0), None, router.hash_price(), None),
             Err(RouterError::WalletRequired),
         ));
     }
@@ -2086,13 +2116,13 @@ mod tests {
         let price = router.hash_price();
 
         assert!(matches!(
-            router.add_bucket_order(target.clone(), hash_days(1e18), None, price),
+            router.add_bucket_order(target.clone(), hash_days(1e18), None, price, None),
             Err(RouterError::Halted),
         ));
 
         router.set_halt(false);
         router
-            .add_bucket_order(target, hash_days(1e18), None, price)
+            .add_bucket_order(target, hash_days(1e18), None, price, None)
             .unwrap();
     }
 
@@ -2194,12 +2224,12 @@ mod tests {
         router.set_capacity_work(hash_days(1e18));
 
         let order = router
-            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price, None)
             .unwrap();
         order.force_status(OrderStatus::Active);
 
         assert!(matches!(
-            router.add_bucket_order(test_upstream_target(), hash_days(6e17), None, price),
+            router.add_bucket_order(test_upstream_target(), hash_days(6e17), None, price, None),
             Err(RouterError::InsufficientCapacity { .. }),
         ));
     }
@@ -2213,12 +2243,12 @@ mod tests {
         router.set_capacity_work(hash_days(1e18));
 
         let order = router
-            .add_bucket_order(test_upstream_target(), hash_days(5e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(5e17), None, price, None)
             .unwrap();
         order.force_status(OrderStatus::Active);
 
         router
-            .add_bucket_order(test_upstream_target(), hash_days(5e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(5e17), None, price, None)
             .unwrap();
     }
 
@@ -2231,11 +2261,11 @@ mod tests {
         router.set_capacity_work(hash_days(1e18));
 
         router
-            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price, None)
             .unwrap();
 
         router
-            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price, None)
             .unwrap();
     }
 
@@ -2248,17 +2278,17 @@ mod tests {
         router.set_capacity_work(hash_days(1e18));
 
         let order = router
-            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(6e17), None, price, None)
             .unwrap();
         order.force_status(OrderStatus::Active);
 
         assert!(matches!(
-            router.add_bucket_order(test_upstream_target(), hash_days(6e17), None, price),
+            router.add_bucket_order(test_upstream_target(), hash_days(6e17), None, price, None),
             Err(RouterError::InsufficientCapacity { .. }),
         ));
 
         let next = router
-            .add_bucket_order(test_upstream_target(), hash_days(4e17), None, price)
+            .add_bucket_order(test_upstream_target(), hash_days(4e17), None, price, None)
             .unwrap();
         assert_eq!(next.id, order.id + 1);
     }
@@ -2275,6 +2305,7 @@ mod tests {
                     hash_days(1.0),
                     None,
                     HashPrice::from_sats(1),
+                    None,
                 ),
                 Err(RouterError::Halted),
             ));
@@ -2286,6 +2317,7 @@ mod tests {
                 hash_days(1.0),
                 None,
                 HashPrice::from_sats(1),
+                None,
             ),
             Err(RouterError::OrderRateLimited { .. }),
         ));
@@ -2371,13 +2403,13 @@ mod tests {
     async fn add_tap_validates_wallet_sync_halt_and_persists() {
         let without_wallet = test_router_with_wallet(None);
         assert!(matches!(
-            without_wallet.add_tap(test_upstream_target()),
+            without_wallet.add_tap(test_upstream_target(), None),
             Err(RouterError::WalletRequired),
         ));
 
         let router = test_router();
         assert!(matches!(
-            router.add_tap(test_upstream_target()),
+            router.add_tap(test_upstream_target(), None),
             Err(RouterError::WalletSyncing),
         ));
 
@@ -2386,12 +2418,12 @@ mod tests {
 
         router.set_halt(true);
         assert!(matches!(
-            router.add_tap(test_upstream_target()),
+            router.add_tap(test_upstream_target(), None),
             Err(RouterError::Halted),
         ));
 
         router.set_halt(false);
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router.add_tap(test_upstream_target(), None).unwrap();
         assert_eq!(tap.id, 0);
         assert_eq!(tap.status(), TapStatus::Active);
         assert_eq!(
@@ -2409,7 +2441,9 @@ mod tests {
         router.set_hash_value(HashValue::from_sats(100));
         router.set_premium_percent(0.0);
 
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .unwrap();
 
         let tx1 =
             wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(10_000), 1);
@@ -2430,6 +2464,7 @@ mod tests {
         let first = router.get_order(0).unwrap();
         assert_eq!(first.payment().unwrap().outpoint, Some(outpoint1));
         assert_eq!(first.payment().unwrap().tap_id, Some(tap.id));
+        assert_eq!(first.referrer(), Some("foo"));
         assert_eq!(first.payment().unwrap().amount, Amount::from_sat(10_000));
         assert_eq!(
             first.target(),
@@ -2470,7 +2505,7 @@ mod tests {
         router.set_hash_value(HashValue::from_sats(100));
         router.set_premium_percent(0.0);
 
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router.add_tap(test_upstream_target(), None).unwrap();
 
         router.set_halt(true);
         router.set_capacity_work(HashDays::new(0.0).unwrap());
@@ -2505,7 +2540,9 @@ mod tests {
         router.set_hash_value(HashValue::from_sats(100));
         router.set_premium_percent(0.0);
 
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .unwrap();
 
         let tx1 =
             wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(5_000), 1);
@@ -2532,6 +2569,7 @@ mod tests {
         let second = router.get_order(1).unwrap();
         assert_eq!(second.status(), OrderStatus::Cancelled);
         assert!(second.is_flagged());
+        assert_eq!(second.referrer(), Some("foo"));
         assert_eq!(second.payment().unwrap().outpoint, Some(outpoint2));
 
         let destination = wallet.test_reveal_address().address;
@@ -2569,7 +2607,9 @@ mod tests {
         ));
 
         wallet.mark_synced();
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .unwrap();
         let tap_address = tap.address.clone();
 
         let tx1 =
@@ -2608,6 +2648,8 @@ mod tests {
         restarted.process_taps();
 
         assert_eq!(restarted.live_orders().len(), 1);
+        assert_eq!(restarted.get_tap(0).unwrap().referrer(), Some("foo"));
+        assert_eq!(restarted.get_order(0).unwrap().referrer(), Some("foo"));
         assert_eq!(restarted.get_tap(0).unwrap().order_ids(), vec![0]);
 
         let tx2 =
@@ -2617,6 +2659,7 @@ mod tests {
         restarted.process_taps();
 
         assert_eq!(restarted.live_orders().len(), 2);
+        assert_eq!(restarted.get_order(1).unwrap().referrer(), Some("foo"));
         assert_eq!(restarted.get_tap(0).unwrap().order_ids(), vec![0, 1]);
 
         restarted.cancel.cancel();
@@ -2632,7 +2675,7 @@ mod tests {
         let wallet = router.wallet.clone().unwrap();
         wallet.mark_synced();
 
-        let tap = router.add_tap(test_upstream_target()).unwrap();
+        let tap = router.add_tap(test_upstream_target(), None).unwrap();
         let confirmed_tx =
             wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(10_000), 1);
         let confirmed_outpoint = OutPoint {
