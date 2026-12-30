@@ -64,9 +64,12 @@ use {
     rolling::RollingCounter,
     router::{
         Router,
-        order::{Bucket, Order, OrderStatus, Review, Terms},
+        order::{
+            Bucket, Order, OrderKind, OrderStatus, OrderTerms, Review, SinkTerms, TerminateOutcome,
+            Terms,
+        },
         referrer::Referrer,
-        tap::{Tap, TapStatus},
+        tap::{Tap, TapKind, TapStatus},
     },
     rust_embed::RustEmbed,
     rustls_acme::{
@@ -86,7 +89,7 @@ use {
     sqlx::{Pool, Postgres, postgres::PgPoolOptions},
     std::{
         cmp::Reverse,
-        collections::{BTreeMap, HashMap, HashSet, VecDeque},
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
         env,
         fmt::{self, Display, Formatter},
         fs,

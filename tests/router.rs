@@ -1982,6 +1982,7 @@ async fn tap_spawns_orders_survives_restart_and_refunds_after_cancel() {
             upstream_target: format!("{username}@{}", pool.stratum_endpoint())
                 .parse()
                 .unwrap(),
+            kind: para::router::tap::TapKind::Bucket,
             referrer: None,
         })
         .await
@@ -2051,6 +2052,212 @@ async fn tap_spawns_orders_survives_restart_and_refunds_after_cancel() {
     let second_detail = router.get_order(second_id).await.unwrap();
     assert_eq!(second_detail.status, OrderStatus::Cancelled);
     assert_eq!(second_detail.review, Review::Flagged);
+    assert_eq!(second_detail.txids, vec![tx2]);
+
+    let refund_response = router
+        .refund_order(second_id, &json!({ "destination": funding_address }))
+        .await
+        .unwrap();
+    assert_eq!(refund_response.status(), StatusCode::OK);
+    let refund: serde_json::Value = refund_response.json().await.unwrap();
+    let outpoints = refund["outpoints"].as_array().unwrap();
+    assert_eq!(outpoints.len(), 1);
+    assert!(outpoints[0].as_str().unwrap().starts_with(&tx2.to_string()));
+}
+
+#[tokio::test]
+#[timeout(300000)]
+async fn sink_tap_lifecycle_fulfills_survives_restart_and_refunds_after_cancel() {
+    let pool_bitcoind = bitcoind();
+    let wallet_bitcoind = spawn_regtest();
+    let descriptor = generate_descriptor();
+    let funding_descriptor = generate_descriptor();
+    let funding_address = fund_wallet(&wallet_bitcoind, &funding_descriptor).await;
+
+    let pool = TestPool::spawn_with_args(&pool_bitcoind, "--start-diff 0.00001");
+    let sink_pool = TestPool::spawn_with_args(&pool_bitcoind, "--start-diff 0.00001");
+    let username = signet_username();
+    let miner_address = fund_wallet(&wallet_bitcoind, &generate_descriptor()).await;
+    let miner_username = format!("{miner_address}.miner");
+
+    let static_sink_arg = format!("--sink-order {username}@{}", sink_pool.stratum_endpoint());
+    let router_args = format!("--start-diff 0.00001 --tick-interval 1 {static_sink_arg}");
+    let router = TestRouter::spawn(&descriptor, &wallet_bitcoind, router_args.as_str());
+
+    for (path, needle) in [
+        ("/", "id=orders-kind"),
+        ("/taps", "id=tap-kind"),
+        ("/tap/0", "id=kind"),
+        ("/order/0", "id=remaining-amount-row"),
+    ] {
+        let html = http_client()
+            .get(format!("{}{path}", router.api_endpoint()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html.status(), StatusCode::OK, "path: {path}");
+        assert!(html.text().await.unwrap().contains(needle), "path: {path}");
+    }
+
+    let response = router
+        .add_tap(&api::TapRequest {
+            upstream_target: format!("{username}@{}", pool.stratum_endpoint())
+                .parse()
+                .unwrap(),
+            kind: para::router::tap::TapKind::Sink,
+            referrer: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let tap: api::TapResponse = response.json().await.unwrap();
+    assert_eq!(tap.kind, para::router::tap::TapKind::Sink);
+    let tap_address = tap.payment_address.assume_checked().to_string();
+
+    let sink_taps: Vec<api::TapSummary> = http_client()
+        .get(format!(
+            "{}/api/router/taps?kind=sink",
+            router.api_endpoint()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sink_taps.len(), 1);
+    assert_eq!(sink_taps[0].id, tap.tap_id);
+    assert_eq!(sink_taps[0].kind, para::router::tap::TapKind::Sink);
+
+    let bucket_taps: Vec<api::TapSummary> = http_client()
+        .get(format!(
+            "{}/api/router/taps?kind=bucket",
+            router.api_endpoint()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bucket_taps.is_empty());
+
+    let tx1 =
+        send_to_address_without_mining(&wallet_bitcoind, &funding_descriptor, &tap_address, 10_000)
+            .await;
+    mine_tx_to_address(&wallet_bitcoind, tx1, &funding_address).await;
+
+    async_timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(detail) = router.get_tap(tap.tap_id).await
+                && detail.orders.len() == 1
+            {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("confirmed deposit should spawn funded sink order");
+
+    let first_id = router.get_tap(tap.tap_id).await.unwrap().orders[0];
+    wait_for_status(&router, first_id, OrderStatus::Active).await;
+
+    let first_detail = router.get_order(first_id).await.unwrap();
+    assert_eq!(
+        first_detail.kind,
+        para::router::order::OrderKind::FundedSink
+    );
+    assert_eq!(first_detail.tap_id, Some(tap.tap_id));
+    assert_eq!(first_detail.target_hashrate, None);
+    assert_eq!(first_detail.end_height, Some(2016));
+    assert_eq!(first_detail.parent_order_id, None);
+    assert_eq!(
+        first_detail.payment_amount,
+        Some(bitcoin::Amount::from_sat(10_000))
+    );
+    assert_eq!(
+        first_detail.remaining_amount,
+        Some(bitcoin::Amount::from_sat(10_000))
+    );
+    assert_eq!(first_detail.txids, vec![tx1]);
+
+    let status = router.get_status().await.unwrap();
+    assert_eq!(status.used_capacity_hash_days.as_f64(), 0.0);
+    assert_eq!(status.bucket_order_count, 0);
+
+    let mut miner = CommandBuilder::new(format!(
+        "miner {} --mode continuous --username {} --cpu-cores 1",
+        router.stratum_endpoint(),
+        miner_username,
+    ))
+    .spawn();
+
+    wait_for_status(&router, first_id, OrderStatus::Fulfilled).await;
+
+    miner.kill().unwrap();
+    miner.wait().unwrap();
+
+    let fulfilled_detail = router.get_order(first_id).await.unwrap();
+    assert_eq!(fulfilled_detail.status, OrderStatus::Fulfilled);
+    assert_eq!(
+        fulfilled_detail.remaining_amount,
+        Some(bitcoin::Amount::ZERO)
+    );
+    assert!(
+        fulfilled_detail.upstream.delivered_hash_days
+            >= fulfilled_detail.requested_hash_days.unwrap()
+    );
+
+    let fulfilled_refund = router
+        .refund_order(first_id, &json!({ "destination": funding_address }))
+        .await
+        .unwrap();
+    assert_eq!(fulfilled_refund.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let router = router.restart(&descriptor, &wallet_bitcoind, router_args.as_str());
+
+    let taps = router.list_taps().await.unwrap();
+    assert_eq!(taps.len(), 1);
+    assert_eq!(taps[0].id, tap.tap_id);
+    assert_eq!(taps[0].kind, para::router::tap::TapKind::Sink);
+    assert_eq!(taps[0].order_count, 1);
+
+    let cold_first = router.get_order(first_id).await.unwrap();
+    assert_eq!(cold_first.kind, para::router::order::OrderKind::FundedSink);
+    assert_eq!(cold_first.status, OrderStatus::Fulfilled);
+    assert_eq!(cold_first.remaining_amount, Some(bitcoin::Amount::ZERO));
+    assert_eq!(cold_first.end_height, Some(2016));
+
+    let response = router.cancel_tap(tap.tap_id).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let tx2 =
+        send_to_address_without_mining(&wallet_bitcoind, &funding_descriptor, &tap_address, 12_000)
+            .await;
+    mine_tx_to_address(&wallet_bitcoind, tx2, &funding_address).await;
+
+    async_timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(detail) = router.get_tap(tap.tap_id).await
+                && detail.orders.len() == 2
+            {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("deposit after cancel should spawn flagged cancelled sink order");
+
+    let second_id = router.get_tap(tap.tap_id).await.unwrap().orders[1];
+    let second_detail = router.get_order(second_id).await.unwrap();
+    assert_eq!(second_detail.status, OrderStatus::Cancelled);
+    assert_eq!(second_detail.review, Review::Flagged);
+    assert_eq!(
+        second_detail.remaining_amount,
+        Some(bitcoin::Amount::from_sat(12_000))
+    );
     assert_eq!(second_detail.txids, vec![tx2]);
 
     let refund_response = router

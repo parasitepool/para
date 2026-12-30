@@ -55,6 +55,14 @@ pub(crate) enum RouterError {
     NoUnspentFunds { id: u32 },
     #[snafu(display("order {id} default refund destination has the wrong network"))]
     InvalidRefundDestination { id: u32 },
+    #[snafu(display("order {id} is not terminal"))]
+    OrderNotTerminal { id: u32 },
+    #[snafu(display("order {id} is already fulfilled"))]
+    OrderFulfilled { id: u32 },
+    #[snafu(display("order {id} is rolling over, try again shortly"))]
+    OrderRollingOver { id: u32 },
+    #[snafu(display("order {id} requires manual refund of {remaining_amount}"))]
+    ManualRefundRequired { id: u32, remaining_amount: Amount },
     #[snafu(display("refund construction failed: {error:#}"))]
     RefundConstruction { error: anyhow::Error },
     #[snafu(display("referrer exceeds maximum length of {max} bytes"))]

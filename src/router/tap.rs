@@ -7,13 +7,23 @@ pub enum TapStatus {
     Cancelled,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapKind {
+    #[default]
+    Bucket,
+    Sink,
+}
+
 struct TapState {
     status: TapStatus,
     processed_outpoints: BTreeMap<OutPoint, u32>,
+    rollover_orders: BTreeSet<u32>,
 }
 
 pub struct Tap {
     pub(crate) id: u32,
+    pub(crate) kind: TapKind,
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) address: Address,
     pub(crate) derivation_index: u32,
@@ -27,6 +37,7 @@ pub struct Tap {
 impl Tap {
     pub(crate) fn new(
         id: u32,
+        kind: TapKind,
         upstream_target: UpstreamTarget,
         address: Address,
         derivation_index: u32,
@@ -35,6 +46,7 @@ impl Tap {
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
+            kind,
             upstream_target,
             address,
             derivation_index,
@@ -44,6 +56,7 @@ impl Tap {
             state: Mutex::new(TapState {
                 status: TapStatus::Active,
                 processed_outpoints: BTreeMap::new(),
+                rollover_orders: BTreeSet::new(),
             }),
             persist_lock: Mutex::new(()),
         })
@@ -57,11 +70,13 @@ impl Tap {
         &self,
         status: TapStatus,
         processed_outpoints: BTreeMap<OutPoint, u32>,
+        rollover_orders: Vec<u32>,
     ) -> entry::TapEntry {
         let now = Instant::now();
 
         entry::TapEntry {
             status,
+            kind: self.kind,
             upstream_target: self.upstream_target.clone(),
             address: self.address.as_unchecked().clone(),
             derivation_index: self.derivation_index,
@@ -69,12 +84,17 @@ impl Tap {
             created_at_secs: epoch::instant_to_epoch_secs(self.created_at, now),
             created_at_height: self.created_at_height,
             processed_outpoints,
+            rollover_orders,
         }
     }
 
     pub(crate) fn to_entry(&self) -> entry::TapEntry {
         let state = self.state.lock();
-        self.build_entry(state.status, state.processed_outpoints.clone())
+        self.build_entry(
+            state.status,
+            state.processed_outpoints.clone(),
+            state.rollover_orders.iter().copied().collect(),
+        )
     }
 
     pub(crate) fn restore(
@@ -89,6 +109,7 @@ impl Tap {
 
         Ok(Arc::new(Self {
             id,
+            kind: tap_entry.kind,
             upstream_target: tap_entry.upstream_target,
             address,
             derivation_index: tap_entry.derivation_index,
@@ -98,6 +119,7 @@ impl Tap {
             state: Mutex::new(TapState {
                 status: tap_entry.status,
                 processed_outpoints: tap_entry.processed_outpoints,
+                rollover_orders: tap_entry.rollover_orders.into_iter().collect(),
             }),
             persist_lock: Mutex::new(()),
         }))
@@ -115,18 +137,20 @@ impl Tap {
     }
 
     pub(crate) fn order_count(&self) -> usize {
-        self.state.lock().processed_outpoints.len()
+        let state = self.state.lock();
+        state.processed_outpoints.len() + state.rollover_orders.len()
     }
 
     pub(crate) fn order_ids(&self) -> Vec<u32> {
-        let mut ids = self
-            .state
-            .lock()
+        let state = self.state.lock();
+        let mut ids = state
             .processed_outpoints
             .values()
+            .chain(state.rollover_orders.iter())
             .copied()
             .collect::<Vec<_>>();
         ids.sort_unstable();
+        ids.dedup();
         ids
     }
 
@@ -143,7 +167,11 @@ impl Tap {
                 return Ok(());
             }
 
-            self.build_entry(TapStatus::Cancelled, state.processed_outpoints.clone())
+            self.build_entry(
+                TapStatus::Cancelled,
+                state.processed_outpoints.clone(),
+                state.rollover_orders.iter().copied().collect(),
+            )
         };
 
         persist(&entry).map_err(|error| RouterError::WalletPersistence { error })?;
@@ -163,19 +191,23 @@ impl Tap {
     ) -> RouterResult<Option<T>> {
         let _guard = self.persist_lock.lock();
 
-        let (status, mut processed) = {
+        let (status, mut processed, rollover_orders) = {
             let state = self.state.lock();
 
             if state.processed_outpoints.contains_key(&outpoint) {
                 return Ok(None);
             }
 
-            (state.status, state.processed_outpoints.clone())
+            (
+                state.status,
+                state.processed_outpoints.clone(),
+                state.rollover_orders.iter().copied().collect(),
+            )
         };
 
         let order_id = allocate_order_id()?;
         processed.insert(outpoint, order_id);
-        let entry = self.build_entry(status, processed);
+        let entry = self.build_entry(status, processed, rollover_orders);
 
         let value = persist(order_id, status, &entry)
             .map_err(|error| RouterError::WalletPersistence { error })?;
@@ -186,6 +218,44 @@ impl Tap {
             .insert(outpoint, order_id);
 
         Ok(Some(value))
+    }
+
+    pub(crate) fn rollover_with<T>(
+        &self,
+        handle: impl FnOnce(
+            TapStatus,
+            &dyn Fn(u32) -> entry::TapEntry,
+        ) -> RouterResult<Option<(u32, T)>>,
+    ) -> RouterResult<Option<T>> {
+        let _guard = self.persist_lock.lock();
+
+        let (status, processed, rollover_orders) = {
+            let state = self.state.lock();
+
+            (
+                state.status,
+                state.processed_outpoints.clone(),
+                state.rollover_orders.clone(),
+            )
+        };
+
+        let make_entry = |new_order_id: u32| {
+            let mut next_rollover = rollover_orders.clone();
+            next_rollover.insert(new_order_id);
+            self.build_entry(
+                status,
+                processed.clone(),
+                next_rollover.into_iter().collect(),
+            )
+        };
+
+        let Some((order_id, order)) = handle(status, &make_entry)? else {
+            return Ok(None);
+        };
+
+        self.state.lock().rollover_orders.insert(order_id);
+
+        Ok(Some(order))
     }
 }
 
@@ -324,8 +394,13 @@ mod tests {
     }
 
     fn test_tap(id: u32) -> Arc<Tap> {
+        test_tap_with_kind(id, TapKind::Bucket)
+    }
+
+    fn test_tap_with_kind(id: u32, kind: TapKind) -> Arc<Tap> {
         Tap::new(
             id,
+            kind,
             "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
                 .parse()
                 .unwrap(),
@@ -353,6 +428,48 @@ mod tests {
 
         case(TapStatus::Active, "\"active\"");
         case(TapStatus::Cancelled, "\"cancelled\"");
+    }
+
+    #[test]
+    fn kind_serde() {
+        #[track_caller]
+        fn case(kind: TapKind, expected: &str) {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<TapKind>(expected).unwrap(), kind);
+        }
+
+        case(TapKind::Bucket, "\"bucket\"");
+        case(TapKind::Sink, "\"sink\"");
+    }
+
+    #[test]
+    fn sink_tap_tracks_deposits_and_rollovers() {
+        let tap = test_tap_with_kind(3, TapKind::Sink);
+
+        tap.process_outpoint_with(outpoint(1, 0), || Ok(10), |id, _, _| Ok(id))
+            .unwrap();
+        tap.process_outpoint_with(outpoint(2, 0), || Ok(11), |id, _, _| Ok(id))
+            .unwrap();
+        assert_eq!(tap.rollover_with::<()>(|_, _| Ok(None)).unwrap(), None);
+        assert!(
+            tap.rollover_with::<()>(|_, _| Err(RouterError::OrderIdExhausted))
+                .is_err()
+        );
+        assert_eq!(tap.order_ids(), vec![10, 11]);
+        assert_eq!(tap.order_count(), 2);
+
+        assert_eq!(
+            tap.rollover_with(|_, _| Ok(Some((12, ())))).unwrap(),
+            Some(())
+        );
+
+        assert_eq!(tap.order_ids(), vec![10, 11, 12]);
+        assert_eq!(tap.order_count(), 3);
+
+        let restored = Tap::restore(3, tap.to_entry(), Network::Testnet).unwrap();
+        assert_eq!(restored.kind, TapKind::Sink);
+        assert_eq!(restored.referrer(), Some("baz"));
+        assert_eq!(restored.order_ids(), vec![10, 11, 12]);
     }
 
     #[test]

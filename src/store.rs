@@ -422,6 +422,7 @@ mod tests {
                 outpoint: None,
                 tap_id: None,
             }),
+            sink: None,
             referrer: None,
             created_at_secs: crate::epoch::instant_to_epoch_secs(now, now),
             stats: stats.to_entry(now),
@@ -716,6 +717,7 @@ mod tests {
 
         entry::TapEntry {
             status,
+            kind: TapKind::Bucket,
             upstream_target: "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
                 .parse()
                 .unwrap(),
@@ -727,6 +729,7 @@ mod tests {
             created_at_secs: crate::epoch::instant_to_epoch_secs(now, now),
             created_at_height: 42,
             processed_outpoints: BTreeMap::new(),
+            rollover_orders: Vec::new(),
         }
     }
 

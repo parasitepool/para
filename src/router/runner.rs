@@ -60,7 +60,9 @@ impl OrderRunner {
                     return Ok(());
                 }
                 Err(BackoffEnd::Exhausted) => {
-                    order.terminate(OrderStatus::Disconnected);
+                    if order.terminate(OrderStatus::Disconnected) == TerminateOutcome::RollingOver {
+                        continue;
+                    }
 
                     return Ok(());
                 }
@@ -86,9 +88,7 @@ impl OrderRunner {
 
                     order.cancel_all_sessions();
 
-                    if order.is_fulfilled() {
-                        Self::fulfill(order);
-
+                    if order.is_fulfilled() && Self::fulfill(order) {
                         return Ok(());
                     }
 
@@ -96,22 +96,25 @@ impl OrderRunner {
                 }
                 _ = async {
                     let mut ticker = ticker(check_interval);
-                    while !order.is_fulfilled() {
+                    while !order.is_fulfilled() || order.lifecycle().rolling_over {
                         ticker.tick().await;
                     }
                 } => {
-                    Self::fulfill(order);
+                    if Self::fulfill(order) {
+                        return Ok(());
+                    }
 
-                    return Ok(());
+                    continue;
                 }
             }
         }
     }
 
     async fn await_payment(&self, order: &Arc<Order>) -> RouterResult<bool> {
-        let Some(payment) = order.payment() else {
-            return Ok(true);
-        };
+        match &order.terms {
+            OrderTerms::StaticSink => return Ok(true),
+            OrderTerms::Bucket(_) | OrderTerms::FundedSink(_) => {}
+        }
 
         let cashier = self.cashier.as_ref().ok_or(RouterError::WalletRequired)?;
 
@@ -128,11 +131,14 @@ impl OrderRunner {
             }
         }
 
-        if payment.outpoint.is_some() || !order.status().awaiting_payment() {
-            return Ok(true);
+        match &order.terms {
+            OrderTerms::Bucket(terms)
+                if terms.payment.outpoint.is_none() && order.status().awaiting_payment() =>
+            {
+                cashier.wait_for_payment(order, &terms.payment).await
+            }
+            _ => Ok(true),
         }
-
-        cashier.wait_for_payment(order, payment).await
     }
 
     fn terminate_unless_shutting_down(&self, order: &Order) {
@@ -141,8 +147,12 @@ impl OrderRunner {
         }
     }
 
-    fn fulfill(order: &Order) {
+    fn fulfill(order: &Order) -> bool {
+        if order.terminate(OrderStatus::Fulfilled) == TerminateOutcome::RollingOver {
+            return false;
+        }
+
         info!("Order {} fulfilled", order.id);
-        order.terminate(OrderStatus::Fulfilled);
+        true
     }
 }

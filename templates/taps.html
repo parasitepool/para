@@ -17,7 +17,7 @@
     </div>
     <div class=table-summary id=taps-summary></div>
     <div id=taps-root class=filter-table>
-      <div class=table-toolbar>
+      <div class="table-toolbar two-filters">
         <label for=taps-search class=toolbar-search>Search
           <input id=taps-search type=search data-filter=search placeholder="ID, address, username, endpoint">
         </label>
@@ -33,6 +33,13 @@
             </div>
           </div>
         </div>
+        <label for=taps-kind>Kind
+          <select id=taps-kind data-filter=kind>
+            <option value="">Any</option>
+            <option value=bucket>Bucket</option>
+            <option value=sink>Sink</option>
+          </select>
+        </label>
         <button class=table-reset type=button>Reset</button>
       </div>
       <div class=table-scroll>
@@ -41,6 +48,7 @@
           <tr>
             <th data-sort=id aria-sort=descending>ID</th>
             <th data-sort=status aria-sort=none>Status</th>
+            <th data-sort=kind aria-sort=none>Kind</th>
             <th data-sort=endpoint aria-sort=none class=col-flex>Endpoint</th>
             <th data-sort=username aria-sort=none>Username</th>
             <th data-sort=payment_address aria-sort=none>Payment Address</th>
@@ -62,6 +70,11 @@
     <div id=tap-modal class="confirm-modal form-modal">
       <h2 id=tap-modal-title>Add Tap</h2>
       <div id=tap-form-fields>
+        <label for=tap-kind>Kind</label>
+        <select id=tap-kind>
+          <option value=bucket>Bucket</option>
+          <option value=sink>Sink</option>
+        </select>
         <label for=tap-endpoint>Endpoint</label>
         <input id=tap-endpoint placeholder="host:port">
         <label for=tap-username>Username</label>
@@ -75,7 +88,7 @@
         <button id=tap-submit>Add</button>
       </div>
       <div id=tap-payment class="modal-payment hidden">
-        <p>Send BTC to this address to spawn orders at the current hash price:</p>
+        <p id=tap-payment-desc>Send BTC to this address to spawn orders at the current hash price:</p>
         <div class=address id=tap-payment-address></div>
         <div class=copied id=tap-payment-copied></div>
         <a class=detail-link id=tap-payment-link></a>
@@ -106,6 +119,7 @@ function renderRow(tap) {
   return `<tr>
     <td>${a(safeId)}</td>
     <td class="${escapeHtml(statusClass(tap.status))}">${a(escapeHtml(formatStatus(tap.status)))}</td>
+    <td>${a(escapeHtml(formatStatus(tap.kind)))}</td>
     <td class=col-flex>${a(escapeHtml(tap.endpoint))}</td>
     <td>${a(escapeHtml(shortUsername))}</td>
     <td><span class=copyable data-full="${fullAddress}" data-formatted="${shortAddress}">${shortAddress}</span></td>
@@ -118,11 +132,12 @@ const tapsTable = initFilterTable({
   defaultSort: { column: 'id', direction: 'desc' },
   sorts: {
     status: compareTapStatus,
+    kind: 'string',
     endpoint: 'string',
     username: 'string',
     payment_address: 'string',
   },
-  ascByDefault: ['status'],
+  ascByDefault: ['status', 'kind'],
   tiebreak: (a, b) => compareNumber(b.id, a.id),
   renderRow,
   onFilterChange: () => startPolling(refresh),
@@ -153,6 +168,7 @@ startPolling(refresh);
 
 {
   const modal = bindModal(document.getElementById('tap-overlay'), ['tap-cancel', 'tap-payment-close']);
+  const kind = document.getElementById('tap-kind');
   const endpoint = document.getElementById('tap-endpoint');
   const username = document.getElementById('tap-username');
   const password = document.getElementById('tap-password');
@@ -161,12 +177,14 @@ startPolling(refresh);
   const formButtons = document.getElementById('tap-form-buttons');
   const modalTitle = document.getElementById('tap-modal-title');
   const payment = document.getElementById('tap-payment');
+  const paymentDesc = document.getElementById('tap-payment-desc');
   const paymentAddress = document.getElementById('tap-payment-address');
   const paymentCopied = document.getElementById('tap-payment-copied');
   const paymentLink = document.getElementById('tap-payment-link');
   const submitBtn = document.getElementById('tap-submit');
 
   document.getElementById('add-tap-btn').addEventListener('click', () => {
+    kind.value = 'bucket';
     endpoint.value = '';
     username.value = '';
     password.value = '';
@@ -198,18 +216,26 @@ startPolling(refresh);
 
     submitBtn.disabled = true;
     try {
-      const data = await sendJson('POST', '/api/router/tap', { upstream_target: target });
+      const data = await sendJson('POST', '/api/router/tap', {
+        upstream_target: target,
+        kind: kind.value,
+      });
+      const descHtml = data.kind === 'sink'
+        ? 'Send BTC to this address to spawn funded sink orders that reprice at each difficulty adjustment:'
+        : 'Send BTC to this address to spawn bucket orders at the current hash price:';
       showModalPayment(
         {
           title: modalTitle,
           hide: [formFields, formButtons],
           error,
+          desc: paymentDesc,
           address: paymentAddress,
           link: paymentLink,
           payment,
         },
         {
           title: 'Tap Created',
+          descHtml,
           address: data.payment_address,
           linkHref: `/tap/${data.tap_id}`,
           linkText: `View Tap #${data.tap_id}`,

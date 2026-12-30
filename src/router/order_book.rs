@@ -157,6 +157,10 @@ impl Orders {
                     self.cold_by_index.insert(bucket.derivation_index, id);
                 }
             }
+        } else if let Some(sink) = &entry.sink
+            && rehydratable_if_funded(&entry)
+        {
+            self.cold_unreviewed_by_outpoint.insert(sink.outpoint, id);
         }
 
         self.cold_totals.absorb(id, &entry);
@@ -172,12 +176,18 @@ impl Orders {
         if let Some(bucket) = &entry.bucket {
             match bucket.outpoint {
                 Some(outpoint) => {
-                    self.cold_unreviewed_by_outpoint.remove(&outpoint);
+                    if self.cold_unreviewed_by_outpoint.get(&outpoint) == Some(&id) {
+                        self.cold_unreviewed_by_outpoint.remove(&outpoint);
+                    }
                 }
                 None => {
                     self.cold_by_index.remove(&bucket.derivation_index);
                 }
             }
+        } else if let Some(sink) = &entry.sink
+            && self.cold_unreviewed_by_outpoint.get(&sink.outpoint) == Some(&id)
+        {
+            self.cold_unreviewed_by_outpoint.remove(&sink.outpoint);
         }
 
         let mut totals = ColdTotals::default();
@@ -274,7 +284,7 @@ impl Orders {
         self.live
             .values()
             .filter(|order| order.status() == status)
-            .filter_map(|order| order.target())
+            .filter_map(|order| order.bucket().map(|bucket| bucket.target))
             .sum()
     }
 
@@ -419,13 +429,10 @@ impl OrderBook {
         self.orders.read().cold_count()
     }
 
-    pub(crate) fn restore(
-        &self,
-        sink_orders: &[UpstreamTarget],
-        execute: &dyn Fn(Arc<Order>),
-    ) -> Result {
+    pub(crate) fn restore(&self, sink_orders: &[UpstreamTarget]) -> Result<Vec<Arc<Order>>> {
         let entries = self.metatron.store().read_orders()?;
         let mut next_id = 0u32;
+        let mut restored = Vec::new();
 
         for (id, entry) in entries {
             let candidate = id
@@ -448,7 +455,7 @@ impl OrderBook {
                 self.metatron.clone(),
             )?;
 
-            if order.is_sink()
+            if order.is_static_sink()
                 && !sink_orders
                     .iter()
                     .any(|target| target == &order.upstream_target)
@@ -460,12 +467,13 @@ impl OrderBook {
                 order.terminate(OrderStatus::Cancelled);
             }
 
-            execute(order);
+            self.add(order.clone());
+            restored.push(order);
         }
 
         self.set_next_id(next_id);
 
-        Ok(())
+        Ok(restored)
     }
 
     pub(crate) fn allocate_id(&self) -> RouterResult<u32> {
@@ -485,44 +493,76 @@ impl OrderBook {
             .add_bucket_order(capacity, target, &self.next_id, make_order)
     }
 
+    fn flag_outpoint_order(
+        order: &Order,
+        status: OrderStatus,
+        unfulfilled_terminal: bool,
+        outpoint: OutPoint,
+        snapshot: &wallet::ReceiptSnapshot,
+    ) {
+        let confirmed = snapshot.is_confirmed_outpoint(outpoint);
+
+        if unfulfilled_terminal && confirmed {
+            order.set_flagged();
+        }
+
+        if status == OrderStatus::Active && !confirmed && order.set_flagged() {
+            warn!("Active order {} payment vanished ({outpoint})", order.id);
+        }
+    }
+
     pub(crate) fn flag_orders(&self, wallet: &Wallet) {
         let Some(snapshot) = wallet.snapshot() else {
             return;
         };
 
         for order in self.orders.read().live() {
-            let Some(payment) = order.payment() else {
-                continue;
-            };
+            let status = order.status();
+            let unfulfilled_terminal =
+                status.is_terminal() && status != OrderStatus::Fulfilled && !order.is_fulfilled();
 
-            if let Some(outpoint) = payment.outpoint {
-                let confirmed = snapshot.is_confirmed_outpoint(outpoint);
+            match &order.terms {
+                OrderTerms::StaticSink => {}
+                OrderTerms::Bucket(terms) => {
+                    let payment = &terms.payment;
 
-                if order.status().is_terminal() && !order.is_fulfilled() && confirmed {
-                    order.set_flagged();
+                    if let Some(outpoint) = payment.outpoint {
+                        Self::flag_outpoint_order(
+                            &order,
+                            status,
+                            unfulfilled_terminal,
+                            outpoint,
+                            &snapshot,
+                        );
+                        continue;
+                    }
+
+                    let received =
+                        snapshot.received_by_deadline(payment.derivation_index, u32::MAX);
+
+                    if unfulfilled_terminal && received > Amount::ZERO {
+                        order.set_flagged();
+                    }
+
+                    if status == OrderStatus::Active
+                        && received < payment.amount
+                        && order.set_flagged()
+                    {
+                        warn!(
+                            "Active order {} payment vanished (received {received} of {})",
+                            order.id, payment.amount,
+                        );
+                    }
                 }
-
-                if order.status() == OrderStatus::Active && !confirmed && order.set_flagged() {
-                    warn!("Active order {} payment vanished ({outpoint})", order.id);
+                OrderTerms::FundedSink(sink) => {
+                    Self::flag_outpoint_order(
+                        &order,
+                        status,
+                        unfulfilled_terminal,
+                        sink.outpoint,
+                        &snapshot,
+                    );
                 }
-
-                continue;
-            }
-
-            let received = snapshot.received_by_deadline(payment.derivation_index, u32::MAX);
-
-            if order.status().is_terminal() && !order.is_fulfilled() && received > Amount::ZERO {
-                order.set_flagged();
-            }
-
-            if order.status() == OrderStatus::Active
-                && received < payment.amount
-                && order.set_flagged()
-            {
-                warn!(
-                    "Active order {} payment vanished (received {received} of {})",
-                    order.id, payment.amount,
-                );
             }
         }
 
@@ -589,7 +629,7 @@ impl OrderBook {
             .live()
             .iter()
             .filter_map(|order| order.payment())
-            .filter(|payment| payment.outpoint.is_none())
+            .filter(|payment| payment.tap_id.is_none())
             .map(|payment| payment.derivation_index)
             .collect::<HashSet<_>>();
 
@@ -733,7 +773,7 @@ mod tests {
             "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx.foo@bar:3333"
                 .parse()
                 .unwrap(),
-            None,
+            OrderTerms::StaticSink,
             None,
             CancellationToken::new(),
             router.metatron.clone(),
@@ -1403,8 +1443,7 @@ mod tests {
             None,
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            price_feed::PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         router.restore(&[]).unwrap();
@@ -1442,8 +1481,7 @@ mod tests {
             None,
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            price_feed::PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         router.restore(&[]).unwrap();
@@ -1532,7 +1570,9 @@ mod tests {
         let (router, wallet) = regtest_wallet_router(&directory);
         wallet.mark_synced();
 
-        let tap = router.add_tap(test_upstream_target(), None).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Bucket, None)
+            .unwrap();
         let tx =
             wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(5_000), 1);
         let outpoint = OutPoint {
@@ -1633,7 +1673,9 @@ mod tests {
         let wallet = router.wallet.clone().unwrap();
         wallet.mark_synced();
 
-        let tap = router.add_tap(test_upstream_target(), None).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Bucket, None)
+            .unwrap();
 
         let dust = wallet.dust_limit() - Amount::from_sat(1);
         let dust_tx = wallet.test_receive_unconfirmed_with_salt(&tap.address, dust, 1);
@@ -1654,6 +1696,117 @@ mod tests {
 
         router.set_hash_value(HashValue::from_sats(100));
         router.set_premium_percent(0.0);
+        router.process_taps();
+
+        assert!(router.audit_receipts().is_empty());
+    }
+
+    #[test]
+    fn flag_orders_handles_funded_sink_reorg_cancel_rollover_and_rehydration() {
+        let directory = tempfile::tempdir().unwrap();
+        let (router, wallet) = regtest_wallet_router(&directory);
+        wallet.mark_synced();
+
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Sink, None)
+            .unwrap();
+        let tx1 =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(5_000), 1);
+        let confirmed_outpoint_1 = OutPoint {
+            txid: tx1.compute_txid(),
+            vout: 0,
+        };
+        let tx2 =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(6_000), 2);
+        let confirmed_outpoint_2 = OutPoint {
+            txid: tx2.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx1);
+        wallet.test_confirm_tx(tx2);
+        wallet.mark_synced();
+
+        let missing_outpoint = OutPoint {
+            txid: Txid::from_byte_array([9; 32]),
+            vout: 0,
+        };
+
+        let make_sink =
+            |id: u32, outpoint: OutPoint, parent_order_id: Option<u32>, status: OrderStatus| {
+                let order = Order::new(
+                    id,
+                    test_upstream_target(),
+                    OrderTerms::FundedSink(SinkTerms {
+                        tap_id: tap.id,
+                        address: tap.address.clone(),
+                        derivation_index: tap.derivation_index,
+                        amount: Amount::from_sat(5_000),
+                        target: hash_days(50.0 * PETA),
+                        created_at_height: 1,
+                        end_height: 2016,
+                        outpoint,
+                        parent_order_id,
+                    }),
+                    None,
+                    CancellationToken::new(),
+                    router.metatron.clone(),
+                );
+                order.force_status(status);
+                order
+            };
+
+        let reorged = make_sink(0, missing_outpoint, None, OrderStatus::Active);
+        let rolled_parent = make_sink(1, confirmed_outpoint_1, None, OrderStatus::Fulfilled);
+        let rolled_active = make_sink(2, confirmed_outpoint_1, Some(1), OrderStatus::Active);
+        let rolled_reorged = make_sink(3, missing_outpoint, Some(1), OrderStatus::Active);
+        let rolled_cancelled = make_sink(4, confirmed_outpoint_1, Some(1), OrderStatus::Cancelled);
+        let cold_cancelled = make_sink(5, confirmed_outpoint_1, None, OrderStatus::Cancelled);
+        let cold_rolled_cancelled =
+            make_sink(6, confirmed_outpoint_2, Some(1), OrderStatus::Cancelled);
+
+        add_orders(
+            router.as_ref(),
+            [
+                reorged.clone(),
+                rolled_parent.clone(),
+                rolled_active.clone(),
+                rolled_reorged.clone(),
+                rolled_cancelled.clone(),
+            ],
+        );
+        router.book.add_cold(5, cold_cancelled.to_entry());
+        router.book.add_cold(6, cold_rolled_cancelled.to_entry());
+
+        router.flag_orders();
+
+        assert!(reorged.is_flagged());
+        assert!(!rolled_parent.is_flagged());
+        assert!(!rolled_active.is_flagged());
+        assert!(rolled_reorged.is_flagged());
+        assert!(rolled_cancelled.is_flagged());
+        assert!(router.get_order(5).unwrap().is_flagged());
+        assert!(router.get_order(6).unwrap().is_flagged());
+    }
+
+    #[tokio::test]
+    async fn audit_receipts_tracks_sink_tap_outpoints() {
+        let directory = tempfile::tempdir().unwrap();
+        let (router, wallet) = regtest_wallet_router(&directory);
+        wallet.mark_synced();
+
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Sink, None)
+            .unwrap();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(5_000), 1);
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+
+        assert_eq!(
+            router.audit_receipts(),
+            vec![(tap.derivation_index, Amount::from_sat(5_000))],
+        );
+
         router.process_taps();
 
         assert!(router.audit_receipts().is_empty());

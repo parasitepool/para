@@ -191,6 +191,9 @@ table tbody tr:hover { background: #1a1a1a; }
 .filter-table .table-toolbar.two-filters {
   grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto;
 }
+.filter-table .table-toolbar.three-filters {
+  grid-template-columns: repeat(3, minmax(150px, 1fr)) auto;
+}
 .filter-table .toolbar-search { grid-column: 1 / -1; }
 .filter-table .table-toolbar label,
 .filter-table .toolbar-label { color: #888; font-size: 1em; }
@@ -332,7 +335,8 @@ table tbody tr:hover { background: #1a1a1a; }
   color: #888;
   font-size: 0.9em;
 }
-.form-modal input {
+.form-modal input,
+.form-modal select {
   width: 100%;
   background: #111;
   border: 1px solid #444;
@@ -395,7 +399,9 @@ table tbody tr:hover { background: #1a1a1a; }
   #log-controls { flex-wrap: wrap; }
   #log-controls input { width: 100%; flex: none; margin-bottom: 10px; }
   #log-controls button { flex: 1; }
-  .filter-table .table-toolbar { grid-template-columns: 1fr; }
+  .filter-table .table-toolbar,
+  .filter-table .table-toolbar.two-filters,
+  .filter-table .table-toolbar.three-filters { grid-template-columns: 1fr; }
   .filter-table table { font-size: 0.75em; }
 }
 @media (max-width: 560px) {

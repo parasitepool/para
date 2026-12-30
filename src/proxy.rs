@@ -73,7 +73,7 @@ impl Proxy {
         let order = Order::new(
             id,
             upstream_target,
-            None,
+            OrderTerms::StaticSink,
             None,
             self.cancel.child_token(),
             self.metatron.clone(),
@@ -87,7 +87,7 @@ impl Proxy {
 
     pub(crate) fn ensure_sink_order(self: &Arc<Self>, upstream_target: UpstreamTarget) {
         if self.book.live_orders().into_iter().any(|order| {
-            order.is_sink()
+            order.is_static_sink()
                 && !order.status().is_terminal()
                 && order.upstream_target == upstream_target
         }) {
@@ -100,10 +100,9 @@ impl Proxy {
     }
 
     pub(crate) fn restore(self: &Arc<Self>, sink_orders: &[UpstreamTarget]) -> Result {
-        self.book.restore(sink_orders, &|order| {
-            self.book.add(order.clone());
+        for order in self.book.restore(sink_orders)? {
             self.runner.spawn(order);
-        })?;
+        }
 
         for upstream_target in sink_orders {
             self.ensure_sink_order(upstream_target.clone());

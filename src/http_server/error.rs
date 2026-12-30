@@ -4,6 +4,7 @@ pub(crate) enum ServerError {
     Internal(Error),
     NotFound(String),
     BadRequest(String),
+    Conflict(String),
     UnprocessableEntity(String),
     ServiceUnavailable(String),
     TooManyRequests(String),
@@ -26,6 +27,7 @@ impl IntoResponse for ServerError {
             }
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+            Self::Conflict(message) => (StatusCode::CONFLICT, message).into_response(),
             Self::UnprocessableEntity(message) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
             }
@@ -65,9 +67,13 @@ impl From<RouterError> for ServerError {
             RouterError::HashPriceBelowMinimum { .. }
             | RouterError::InsufficientCapacity { .. }
             | RouterError::NoUnspentFunds { .. }
+            | RouterError::OrderNotTerminal { .. }
+            | RouterError::OrderFulfilled { .. }
+            | RouterError::ManualRefundRequired { .. }
             | RouterError::RefundConstruction { .. } => {
                 Self::UnprocessableEntity(error.to_string())
             }
+            RouterError::OrderRollingOver { .. } => Self::Conflict(error.to_string()),
             RouterError::OrderNotFound { .. } => Self::NotFound(error.to_string()),
             RouterError::Halted
             | RouterError::ShuttingDown

@@ -494,6 +494,14 @@ impl Metatron {
         txn.commit()
     }
 
+    pub(crate) fn persist_order_entry(&self, id: u32, order: &store::entry::OrderEntry) -> Result {
+        let txn = self.store.begin()?;
+
+        txn.insert_order(id, order)?;
+
+        txn.commit()
+    }
+
     pub(crate) fn persist_tap_entry(&self, id: u32, tap: &store::entry::TapEntry) -> Result {
         let txn = self.store.begin()?;
 
@@ -512,6 +520,24 @@ impl Metatron {
         let txn = self.store.begin()?;
 
         txn.insert_order(order_id, order)?;
+        txn.insert_tap(tap_id, tap)?;
+
+        txn.commit()
+    }
+
+    pub(crate) fn persist_rollover(
+        &self,
+        old_id: u32,
+        old_order: &store::entry::OrderEntry,
+        new_id: u32,
+        new_order: &store::entry::OrderEntry,
+        tap_id: u32,
+        tap: &store::entry::TapEntry,
+    ) -> Result {
+        let txn = self.store.begin()?;
+
+        txn.insert_order(old_id, old_order)?;
+        txn.insert_order(new_id, new_order)?;
         txn.insert_tap(tap_id, tap)?;
 
         txn.commit()

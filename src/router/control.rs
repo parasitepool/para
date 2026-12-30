@@ -8,6 +8,12 @@ const MAX_OVERFLOW_TRIMS_PER_TICK: usize = 1;
 const DEFICIT_PERSIST_TICKS: usize = 2;
 const OVERFLOW_PERSIST_TICKS: usize = 3;
 
+#[derive(Copy, Clone)]
+enum DrainScope {
+    AllSinks,
+    StaticOnly,
+}
+
 #[derive(Default)]
 struct Ticks {
     deficit: HashMap<u32, usize>,
@@ -129,7 +135,7 @@ impl Control {
         candidates
             .iter()
             .filter(|order| order.is_sink())
-            .min_by_key(|order| order.hashrate_1m(now))
+            .min_by_key(|order| (!order.is_funded_sink(), order.hashrate_1m(now)))
             .cloned()
     }
 
@@ -213,7 +219,7 @@ impl Control {
             })
             .collect::<Vec<_>>();
 
-        sessions.sort_by_key(|(_, detail)| Reverse(detail.hashrate));
+        sessions.sort_by_key(|(order, detail)| (order.is_funded_sink(), Reverse(detail.hashrate)));
 
         sessions
     }
@@ -250,12 +256,15 @@ impl Control {
             return Trim::default();
         }
 
-        for (order, detail) in candidates.iter().rev() {
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by_key(|(order, detail)| (order.is_funded_sink(), detail.hashrate));
+
+        for (order, detail) in ordered {
             if order.trim_session(detail.id, now) {
                 budget.consume(detail.hashrate, 1);
 
                 return Trim {
-                    sessions: vec![*detail],
+                    sessions: vec![detail],
                 };
             }
         }
@@ -293,10 +302,18 @@ impl Control {
         trimmed
     }
 
-    fn drain_sinks(orders: &[Arc<Order>], max_sessions: usize, now: Instant) -> Trim {
+    fn drain_sinks(
+        orders: &[Arc<Order>],
+        max_sessions: usize,
+        scope: DrainScope,
+        now: Instant,
+    ) -> Trim {
         let mut sessions = orders
             .iter()
-            .filter(|order| order.is_sink())
+            .filter(|order| match scope {
+                DrainScope::AllSinks => order.is_sink(),
+                DrainScope::StaticOnly => order.is_static_sink(),
+            })
             .flat_map(|order| {
                 order
                     .session_details(now)
@@ -305,7 +322,7 @@ impl Control {
             })
             .collect::<Vec<_>>();
 
-        sessions.sort_by_key(|(_, detail)| Reverse(detail.hashrate));
+        sessions.sort_by_key(|(order, detail)| (order.is_funded_sink(), Reverse(detail.hashrate)));
 
         let mut sink_trimmed = Trim::default();
 
@@ -351,6 +368,12 @@ impl Control {
 
         let mut budget = demand;
 
+        let funded_sink_slots = orders
+            .iter()
+            .filter(|order| order.is_funded_sink() && order.is_routable())
+            .map(|order| order.available_enonce_slots())
+            .fold(0usize, usize::saturating_add);
+
         let (sink_trimmed, overflow_trimmed) = if pace {
             if !demand.exhausted() {
                 let sinks = Self::active_sink_sessions(orders, now);
@@ -366,8 +389,14 @@ impl Control {
 
                 (sink_trimmed, overflow_trimmed)
             } else {
+                let sink_trimmed = if funded_sink_slots > 0 {
+                    Self::drain_sinks(orders, funded_sink_slots, DrainScope::StaticOnly, now)
+                } else {
+                    Trim::default()
+                };
+
                 (
-                    Trim::default(),
+                    sink_trimmed,
                     Self::trim_overflow(&persistent_overflow, None, now),
                 )
             }
@@ -378,8 +407,8 @@ impl Control {
                 .map(|order| order.available_enonce_slots())
                 .fold(0usize, usize::saturating_add);
 
-            let sink_trimmed = if bucket_slots > 0 {
-                let trimmed = Self::drain_sinks(orders, bucket_slots, now);
+            let bucket_drain = if bucket_slots > 0 {
+                let trimmed = Self::drain_sinks(orders, bucket_slots, DrainScope::AllSinks, now);
 
                 budget.consume(trimmed.hashrate(), trimmed.sessions.len());
 
@@ -387,6 +416,14 @@ impl Control {
             } else {
                 Trim::default()
             };
+
+            let static_drain = if funded_sink_slots > 0 {
+                Self::drain_sinks(orders, funded_sink_slots, DrainScope::StaticOnly, now)
+            } else {
+                Trim::default()
+            };
+
+            let sink_trimmed = bucket_drain + static_drain;
 
             let overflow_trimmed = Self::trim_overflow(&overflowing, Some(&mut budget), now);
 
@@ -458,20 +495,23 @@ mod tests {
         status: OrderStatus,
         metatron: &Arc<Metatron>,
     ) -> Arc<Order> {
-        let terms = target.map(|target| Terms {
-            payment: Payment {
-                address: test_address(),
-                derivation_index: 0,
-                amount: Amount::from_sat(1000),
-                created_at_height: 0,
-                outpoint: None,
-                tap_id: None,
-            },
-            bucket: Bucket {
-                target,
-                hash_rate: None,
-            },
-        });
+        let terms = match target {
+            Some(target) => OrderTerms::Bucket(Terms {
+                payment: Payment {
+                    address: test_address(),
+                    derivation_index: 0,
+                    amount: Amount::from_sat(1000),
+                    created_at_height: 0,
+                    outpoint: None,
+                    tap_id: None,
+                },
+                bucket: Bucket {
+                    target,
+                    hash_rate: None,
+                },
+            }),
+            None => OrderTerms::StaticSink,
+        };
         let order = Order::new(
             id,
             "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.worker@bar:3333"
@@ -1565,5 +1605,215 @@ mod tests {
 
         case(false);
         case(true);
+    }
+
+    fn test_funded_sink(id: u32, metatron: &Arc<Metatron>) -> Arc<Order> {
+        let order = Order::new(
+            id,
+            "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
+                .parse()
+                .unwrap(),
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: 0,
+                address: test_address(),
+                derivation_index: 0,
+                amount: Amount::from_sat(100_000),
+                target: hash_days(1e15),
+                created_at_height: 1,
+                end_height: 2016,
+                outpoint: OutPoint {
+                    txid: Txid::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                parent_order_id: Some(0),
+            }),
+            None,
+            CancellationToken::new(),
+            metatron.clone(),
+        );
+
+        order.force_status(OrderStatus::Active);
+        *order.upstream.lock() = Some(Upstream::test(id, metatron.clone()));
+        let _ = order.allocator.set(Arc::new(EnonceAllocator::new(
+            Extranonces::Pool(PoolExtranonces::new(4, 4).unwrap()),
+            id,
+        )));
+
+        order
+    }
+
+    #[test]
+    fn next_order_prefers_funded_sink_over_static_sink() {
+        let control = test_control();
+        let static_sink = test_order(0, None, OrderStatus::Active, &control.metatron);
+        let funded_sink = test_funded_sink(1, &control.metatron);
+        register_session(&control.metatron, &funded_sink, "aaaa", "foo", 50.0);
+
+        let selected = control
+            .next_order(&[static_sink, funded_sink.clone()], true)
+            .unwrap();
+        assert_eq!(selected.id, funded_sink.id);
+    }
+
+    #[test]
+    fn rebalance_trims_static_sink_before_funded_sink() {
+        let control = test_control();
+        let starving = test_order(
+            0,
+            Some(hash_days(1e9)),
+            OrderStatus::Active,
+            &control.metatron,
+        );
+        let static_sink = test_order(1, None, OrderStatus::Active, &control.metatron);
+        let funded_sink = test_funded_sink(2, &control.metatron);
+
+        let static_cancel = register_session(&control.metatron, &static_sink, "aaaa", "foo", 15.0);
+        let funded_cancel = register_session(&control.metatron, &funded_sink, "bbbb", "bar", 15.0);
+
+        control.rebalance(&[starving, static_sink, funded_sink], true);
+
+        assert!(static_cancel.is_cancelled());
+        assert!(!funded_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn rebalance_drains_static_sink_into_funded_sink_when_no_bucket_demand() {
+        #[track_caller]
+        fn case(pace: bool) {
+            let control = test_control();
+            let static_sink = test_order(0, None, OrderStatus::Active, &control.metatron);
+            let funded_sink = test_funded_sink(1, &control.metatron);
+
+            let static_cancel =
+                register_session(&control.metatron, &static_sink, "aaaa", "foo", 15.0);
+            let funded_cancel =
+                register_session(&control.metatron, &funded_sink, "bbbb", "bar", 15.0);
+
+            control.rebalance(&[static_sink, funded_sink], pace);
+
+            assert!(static_cancel.is_cancelled());
+            assert!(!funded_cancel.is_cancelled());
+        }
+
+        case(true);
+        case(false);
+    }
+
+    #[test]
+    fn rebalance_oversize_and_unpaced_drain_trim_static_before_funded_sink() {
+        let control = test_control();
+        let starving = test_order(
+            0,
+            Some(hash_days(10.0)),
+            OrderStatus::Active,
+            &control.metatron,
+        );
+        let static_sink = test_order(1, None, OrderStatus::Active, &control.metatron);
+        let funded_sink = test_funded_sink(2, &control.metatron);
+
+        let static_cancel = register_session(&control.metatron, &static_sink, "aaaa", "foo", 100.0);
+        let funded_cancel = register_session(&control.metatron, &funded_sink, "bbbb", "bar", 50.0);
+
+        control.rebalance(&[starving, static_sink, funded_sink], true);
+
+        assert!(static_cancel.is_cancelled());
+        assert!(!funded_cancel.is_cancelled());
+
+        let control = test_control();
+        let bucket = test_order(
+            0,
+            Some(hash_days(1e9)),
+            OrderStatus::Active,
+            &control.metatron,
+        );
+        fill_order_slots(&bucket, 1);
+        let static_sink = test_order(1, None, OrderStatus::Active, &control.metatron);
+        let funded_sink = test_funded_sink(2, &control.metatron);
+
+        let static_cancel = register_session(&control.metatron, &static_sink, "aaaa", "foo", 10.0);
+        let funded_cancel = register_session(&control.metatron, &funded_sink, "bbbb", "bar", 100.0);
+
+        control.rebalance(&[bucket, static_sink, funded_sink], false);
+
+        assert!(static_cancel.is_cancelled());
+        assert!(!funded_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn next_order_balances_funded_sinks_and_skips_fulfilled_funded_sink() {
+        let control = test_control();
+        let static_sink = test_order(0, None, OrderStatus::Active, &control.metatron);
+        let busy_funded = test_funded_sink(1, &control.metatron);
+        let idle_funded = test_funded_sink(2, &control.metatron);
+        register_session(&control.metatron, &busy_funded, "aaaa", "foo", 50.0);
+
+        let selected = control
+            .next_order(
+                &[
+                    static_sink.clone(),
+                    busy_funded.clone(),
+                    idle_funded.clone(),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(selected.id, idle_funded.id);
+
+        set_delivered_work(&control.metatron, &busy_funded, 1e15);
+        assert!(!busy_funded.is_routable());
+
+        let routable = [static_sink.clone(), busy_funded]
+            .into_iter()
+            .filter(|order| order.is_routable())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            control.next_order(&routable, true).unwrap().id,
+            static_sink.id
+        );
+    }
+
+    #[test]
+    fn rebalance_trims_fitting_funded_sink_when_static_sink_exceeds_max_trim() {
+        let control = test_control();
+        let starving = test_order(
+            0,
+            Some(hash_days(1e9)),
+            OrderStatus::Active,
+            &control.metatron,
+        );
+        let static_sink = test_order(1, None, OrderStatus::Active, &control.metatron);
+        let funded_sink = test_funded_sink(2, &control.metatron);
+
+        let static_cancel = register_session(&control.metatron, &static_sink, "aaaa", "foo", 100.0);
+        let funded_cancel = register_session(&control.metatron, &funded_sink, "bbbb", "bar", 10.0);
+
+        control.rebalance(&[starving, static_sink, funded_sink], true);
+
+        assert!(!static_cancel.is_cancelled());
+        assert!(funded_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn unpaced_rebalance_drains_remaining_static_sessions_into_funded_sink() {
+        let control = test_control();
+        let bucket = test_order(
+            0,
+            Some(hash_days(1e9)),
+            OrderStatus::Active,
+            &control.metatron,
+        );
+        fill_order_slots(&bucket, 1);
+        let static_sink = test_order(1, None, OrderStatus::Active, &control.metatron);
+        let funded_sink = test_funded_sink(2, &control.metatron);
+
+        let first_static = register_session(&control.metatron, &static_sink, "aaaa", "foo", 20.0);
+        let second_static = register_session(&control.metatron, &static_sink, "bbbb", "bar", 10.0);
+        let funded_cancel = register_session(&control.metatron, &funded_sink, "cccc", "baz", 30.0);
+
+        control.rebalance(&[bucket, static_sink, funded_sink], false);
+
+        assert!(first_static.is_cancelled());
+        assert!(second_static.is_cancelled());
+        assert!(!funded_cancel.is_cancelled());
     }
 }

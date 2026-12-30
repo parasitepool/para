@@ -1352,7 +1352,7 @@ mod tests {
             let order = Order::new(
                 0,
                 format!("{}@foo:3333", client.username()).parse().unwrap(),
-                None,
+                OrderTerms::StaticSink,
                 None,
                 cancel.clone(),
                 metatron.clone(),

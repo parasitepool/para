@@ -1,6 +1,9 @@
 use {
     super::*,
-    crate::{api, generator::get_block_template, hash::price::difficulty_multiplier, http_server},
+    crate::{
+        api, generator::get_block_template, hash::price::difficulty_multiplier, http_server,
+        router::price_feed::PriceFeed,
+    },
 };
 
 #[derive(Parser, Debug)]
@@ -53,8 +56,11 @@ impl RouterCommand {
             Some(wallet),
             tasks.clone(),
             cancel_token.clone(),
-            initial_hash_value,
-            initial_difficulty_multiplier,
+            PriceFeed::new(
+                initial_hash_value,
+                initial_difficulty_multiplier,
+                template.height,
+            ),
         ));
 
         router.restore(settings.sink_orders())?;

@@ -68,12 +68,16 @@ impl OrderResponse {
 pub struct TapRequest {
     pub upstream_target: UpstreamTarget,
     #[serde(default)]
+    pub kind: TapKind,
+    #[serde(default)]
     pub referrer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TapResponse {
     pub tap_id: u32,
+    #[serde(default)]
+    pub kind: TapKind,
     pub payment_address: Address<NetworkUnchecked>,
     pub upstream_target: UpstreamTarget,
 }
@@ -82,6 +86,7 @@ impl TapResponse {
     pub(crate) fn from_tap(tap: &Tap) -> Self {
         Self {
             tap_id: tap.id,
+            kind: tap.kind,
             payment_address: tap.address.as_unchecked().clone(),
             upstream_target: tap.upstream_target.clone(),
         }
@@ -92,6 +97,8 @@ impl TapResponse {
 pub struct TapSummary {
     pub id: u32,
     pub status: TapStatus,
+    #[serde(default)]
+    pub kind: TapKind,
     pub endpoint: String,
     pub username: String,
     pub payment_address: Address<NetworkUnchecked>,
@@ -105,6 +112,7 @@ impl TapSummary {
         Self {
             id: tap.id,
             status: tap.status(),
+            kind: tap.kind,
             endpoint: tap.upstream_target.endpoint().to_string(),
             username: tap.upstream_target.username().to_string(),
             payment_address: tap.address.as_unchecked().clone(),
@@ -118,6 +126,8 @@ impl TapSummary {
 pub struct TapDetail {
     pub id: u32,
     pub status: TapStatus,
+    #[serde(default)]
+    pub kind: TapKind,
     pub upstream_target: UpstreamTarget,
     pub payment_address: Address<NetworkUnchecked>,
     pub created_at: u64,
@@ -132,6 +142,7 @@ impl TapDetail {
         Self {
             id: tap.id,
             status: tap.status(),
+            kind: tap.kind,
             upstream_target: tap.upstream_target.clone(),
             payment_address: tap.address.as_unchecked().clone(),
             created_at: epoch::instant_to_epoch_secs(tap.created_at, now) as u64,
@@ -145,6 +156,7 @@ impl TapDetail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderSummary {
     pub id: u32,
+    pub kind: OrderKind,
     pub status: OrderStatus,
     pub review: Review,
     pub endpoint: String,
@@ -156,6 +168,8 @@ pub struct OrderSummary {
     pub best_share: Option<Difficulty>,
     pub tap_id: Option<u32>,
     #[serde(default)]
+    pub end_height: Option<u32>,
+    #[serde(default)]
     pub referrer: Option<String>,
 }
 
@@ -164,6 +178,7 @@ impl OrderSummary {
         let stats = order.stats();
         Self {
             id: order.id,
+            kind: order.kind(),
             status: order.status(),
             review: order.review(),
             endpoint: order.upstream_target.endpoint().to_string(),
@@ -173,28 +188,29 @@ impl OrderSummary {
             hashrate: stats.hashrate_1m(now),
             delivered_hash_days: stats.delivered_work().to_hash_days(),
             best_share: stats.best_share,
-            tap_id: order.payment().and_then(|payment| payment.tap_id),
+            tap_id: order.tap_id(),
+            end_height: order.end_height(),
             referrer: order.referrer().map(str::to_string),
         }
     }
 
     pub(crate) fn from_entry(id: u32, entry: &entry::OrderEntry, now: Instant) -> Result<Self> {
         let stats = Stats::from_entry(entry.stats.clone())?;
+
         Ok(Self {
             id,
+            kind: entry.kind(),
             status: entry.status,
             review: entry.review,
             endpoint: entry.upstream_target.endpoint().to_string(),
             username: entry.upstream_target.username().to_string(),
-            requested_hash_days: entry.bucket.as_ref().map(|bucket| bucket.target),
-            target_hashrate: entry
-                .bucket
-                .as_ref()
-                .map(|bucket| Bucket::from(bucket).target_hashrate()),
+            requested_hash_days: entry.requested_hash_days(),
+            target_hashrate: entry.target_hashrate(),
             hashrate: stats.hashrate_1m(now),
             delivered_hash_days: stats.delivered_work().to_hash_days(),
             best_share: stats.best_share,
-            tap_id: entry.bucket.as_ref().and_then(|bucket| bucket.tap_id),
+            tap_id: entry.tap_id(),
+            end_height: entry.end_height(),
             referrer: entry.referrer.clone(),
         })
     }
@@ -203,6 +219,7 @@ impl OrderSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrderDetail {
     pub id: u32,
+    pub kind: OrderKind,
     pub status: OrderStatus,
     pub review: Review,
     pub upstream_target: UpstreamTarget,
@@ -214,6 +231,12 @@ pub struct OrderDetail {
     pub payment_address: Option<Address<NetworkUnchecked>>,
     pub payment_amount: Option<Amount>,
     pub tap_id: Option<u32>,
+    #[serde(default)]
+    pub end_height: Option<u32>,
+    #[serde(default)]
+    pub parent_order_id: Option<u32>,
+    #[serde(default)]
+    pub remaining_amount: Option<Amount>,
     #[serde(default)]
     pub referrer: Option<String>,
     pub txids: Vec<Txid>,
@@ -232,7 +255,9 @@ impl OrderDetail {
         txids: Vec<Txid>,
     ) -> Self {
         let upstream_conn = order.upstream();
-        let payment = order.payment();
+        let lifecycle = order.lifecycle();
+        let stats = order.stats();
+        let delivered = stats.delivered_work();
         let disconnects = metatron.connections().order_disconnects(order.id);
 
         let (sessions, downstream) = match &upstream_conn {
@@ -242,8 +267,9 @@ impl OrderDetail {
 
         Self {
             id: order.id,
-            status: order.status(),
-            review: order.review(),
+            kind: order.kind(),
+            status: lifecycle.status,
+            review: lifecycle.review,
             upstream_target: order.upstream_target.clone(),
             upstream_address: upstream_conn
                 .as_ref()
@@ -252,14 +278,19 @@ impl OrderDetail {
             requested_hash_days: order.target(),
             target_hashrate: order.target_hashrate(),
             hash_price: order.hash_price(),
-            payment_address: payment.map(|payment| payment.address.as_unchecked().clone()),
-            payment_amount: payment.map(|payment| payment.amount),
-            tap_id: payment.and_then(|payment| payment.tap_id),
+            payment_address: order
+                .payment_address()
+                .map(|address| address.as_unchecked().clone()),
+            payment_amount: order.payment_amount(),
+            tap_id: order.tap_id(),
+            end_height: order.end_height(),
+            parent_order_id: order.parent_order_id(),
+            remaining_amount: order.remaining_amount(lifecycle, delivered),
             referrer: order.referrer().map(str::to_string),
             txids,
             created_at: epoch::instant_to_epoch_secs(order.created_at, now) as u64,
-            created_at_height: payment.map(|payment| payment.created_at_height),
-            upstream: MiningStats::from_stats(&order.stats(), now),
+            created_at_height: order.created_at_height(),
+            upstream: MiningStats::from_stats(&stats, now),
             downstream: MiningStats::from_stats(&downstream, now),
             sessions: sessions
                 .into_iter()
@@ -276,28 +307,30 @@ impl OrderDetail {
     ) -> Result<Self> {
         let now = Instant::now();
         let disconnects = connections.order_disconnects(id);
-        let bucket = entry.bucket.as_ref();
         let stats = Stats::from_entry(entry.stats.clone())?;
+        let delivered = stats.delivered_work();
 
         Ok(Self {
             id,
+            kind: entry.kind(),
             status: entry.status,
             review: entry.review,
             upstream_target: entry.upstream_target.clone(),
             upstream_address: None,
             upstream_disconnects_total: disconnects,
-            requested_hash_days: bucket.map(|bucket| bucket.target),
-            target_hashrate: bucket.map(|bucket| Bucket::from(bucket).target_hashrate()),
-            hash_price: bucket.map(|bucket| {
-                HashPrice::from_total(Amount::from_sat(bucket.amount_sat), bucket.target)
-            }),
-            payment_address: bucket.map(|bucket| bucket.address.clone()),
-            payment_amount: bucket.map(|bucket| Amount::from_sat(bucket.amount_sat)),
-            tap_id: bucket.and_then(|bucket| bucket.tap_id),
+            requested_hash_days: entry.requested_hash_days(),
+            target_hashrate: entry.target_hashrate(),
+            hash_price: entry.hash_price(),
+            payment_address: entry.payment_address().cloned(),
+            payment_amount: entry.payment_amount(),
+            tap_id: entry.tap_id(),
+            end_height: entry.end_height(),
+            parent_order_id: entry.parent_order_id(),
+            remaining_amount: entry.remaining_amount(delivered),
             referrer: entry.referrer.clone(),
             txids,
             created_at: entry.created_at_secs as u64,
-            created_at_height: bucket.map(|bucket| bucket.created_at_height),
+            created_at_height: entry.created_at_height(),
             upstream: MiningStats::from_stats(&stats, now),
             downstream: MiningStats::from_stats(&Stats::new(), now),
             sessions: Vec::new(),
@@ -396,11 +429,24 @@ async fn order_detail(
             .unwrap_or_default()
     };
 
+    let sink_txids = |derivation_index: u32, outpoint: OutPoint, parent_order_id: Option<u32>| {
+        if parent_order_id.is_none() {
+            txids_for(derivation_index, Some(outpoint))
+        } else {
+            Vec::new()
+        }
+    };
+
     if let Some(order) = router.get_order(id) {
-        let txids = order
-            .payment()
-            .map(|payment| txids_for(payment.derivation_index, payment.outpoint))
-            .unwrap_or_default();
+        let txids = match &order.terms {
+            OrderTerms::StaticSink => Vec::new(),
+            OrderTerms::Bucket(terms) => {
+                txids_for(terms.payment.derivation_index, terms.payment.outpoint)
+            }
+            OrderTerms::FundedSink(sink) => {
+                sink_txids(sink.derivation_index, sink.outpoint, sink.parent_order_id)
+            }
+        };
 
         return Ok(Json(OrderDetail::from_order(
             &order,
@@ -415,11 +461,13 @@ async fn order_detail(
         .cold_order(id)
         .ok_or_not_found(|| format!("Order {id}"))?;
 
-    let txids = entry
-        .bucket
-        .as_ref()
-        .map(|bucket| txids_for(bucket.derivation_index, bucket.outpoint))
-        .unwrap_or_default();
+    let txids = if let Some(bucket) = entry.bucket.as_ref() {
+        txids_for(bucket.derivation_index, bucket.outpoint)
+    } else if let Some(sink) = entry.sink.as_ref() {
+        sink_txids(sink.derivation_index, sink.outpoint, sink.parent_order_id)
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(OrderDetail::from_entry(
         id,
@@ -452,7 +500,7 @@ async fn add_order(
         })
         .await??;
 
-    let terms = order.terms.as_ref().context("bucket order missing terms")?;
+    let terms = order.bucket_terms().context("bucket order missing terms")?;
 
     Ok((
         StatusCode::CREATED,
@@ -476,7 +524,7 @@ async fn add_tap(
         .map_or(Ok(None), Referrer::parse)?;
 
     let tap = router
-        .blocking(move |router| router.add_tap(request.upstream_target, referrer))
+        .blocking(move |router| router.add_tap(request.upstream_target, request.kind, referrer))
         .await??;
 
     Ok((
@@ -574,6 +622,7 @@ impl ListQuery {
 struct TapsQuery {
     list: ListQuery,
     statuses: Vec<TapStatus>,
+    kind: Option<TapKind>,
 }
 
 impl TapsQuery {
@@ -585,10 +634,17 @@ impl TapsQuery {
                 continue;
             }
 
-            if key == "status" {
-                for status in value.split(',').filter(|status| !status.is_empty()) {
-                    query.statuses.push(parse_tap_status(status)?);
+            match key.as_str() {
+                "status" => {
+                    for status in value.split(',').filter(|status| !status.is_empty()) {
+                        query.statuses.push(parse_tap_status(status)?);
+                    }
                 }
+                "kind" if !value.trim().is_empty() => {
+                    query.kind = Some(parse_tap_kind(&value)?);
+                }
+                "kind" => query.kind = None,
+                _ => {}
             }
         }
 
@@ -597,6 +653,12 @@ impl TapsQuery {
 
     fn matches(&self, tap: &Tap) -> bool {
         if !self.statuses.is_empty() && !self.statuses.contains(&tap.status()) {
+            return false;
+        }
+
+        if let Some(kind) = self.kind
+            && tap.kind != kind
+        {
             return false;
         }
 
@@ -615,6 +677,16 @@ fn parse_tap_status(value: &str) -> ServerResult<TapStatus> {
         "cancelled" => Ok(TapStatus::Cancelled),
         _ => Err(ServerError::BadRequest(format!(
             "invalid tap status filter `{value}`"
+        ))),
+    }
+}
+
+fn parse_tap_kind(value: &str) -> ServerResult<TapKind> {
+    match value {
+        "bucket" => Ok(TapKind::Bucket),
+        "sink" => Ok(TapKind::Sink),
+        _ => Err(ServerError::BadRequest(format!(
+            "invalid tap kind filter `{value}`"
         ))),
     }
 }
@@ -675,16 +747,16 @@ async fn cancel_tap(
 }
 
 #[derive(Copy, Clone)]
-enum OrderKind {
+enum OrderKindFilter {
     Bucket,
     Sink,
 }
 
-impl OrderKind {
-    fn matches(self, has_bucket: bool) -> bool {
+impl OrderKindFilter {
+    fn matches(self, kind: OrderKind) -> bool {
         match self {
-            Self::Bucket => has_bucket,
-            Self::Sink => !has_bucket,
+            Self::Bucket => kind == OrderKind::Bucket,
+            Self::Sink => matches!(kind, OrderKind::FundedSink | OrderKind::StaticSink),
         }
     }
 }
@@ -694,7 +766,7 @@ struct OrdersQuery {
     list: ListQuery,
     statuses: Vec<OrderStatus>,
     review: Option<Review>,
-    kind: Option<OrderKind>,
+    kind: Option<OrderKindFilter>,
     tap_id: Option<u32>,
 }
 
@@ -745,22 +817,19 @@ impl OrdersQuery {
             return false;
         }
 
-        if self
-            .kind
-            .is_some_and(|kind| !kind.matches(!order.is_sink()))
-        {
+        if self.kind.is_some_and(|kind| !kind.matches(order.kind())) {
             return false;
         }
 
         if let Some(tap_id) = self.tap_id
-            && order.payment().and_then(|payment| payment.tap_id) != Some(tap_id)
+            && order.tap_id() != Some(tap_id)
         {
             return false;
         }
 
         let payment_address = order
-            .payment()
-            .map(|payment| payment.address.as_unchecked());
+            .payment_address()
+            .map(|address| address.as_unchecked());
 
         self.list.matches(
             order.id,
@@ -781,25 +850,20 @@ impl OrdersQuery {
             return false;
         }
 
-        if self
-            .kind
-            .is_some_and(|kind| !kind.matches(entry.bucket.is_some()))
-        {
+        if self.kind.is_some_and(|kind| !kind.matches(entry.kind())) {
             return false;
         }
 
         if let Some(tap_id) = self.tap_id
-            && entry.bucket.as_ref().and_then(|bucket| bucket.tap_id) != Some(tap_id)
+            && entry.tap_id() != Some(tap_id)
         {
             return false;
         }
 
-        let payment_address = entry.bucket.as_ref().map(|bucket| &bucket.address);
-
         self.list.matches(
             id,
             &entry.upstream_target,
-            payment_address,
+            entry.payment_address(),
             entry.referrer.as_deref(),
         )
     }
@@ -820,10 +884,10 @@ fn parse_order_status(value: &str) -> ServerResult<OrderStatus> {
     }
 }
 
-fn parse_order_kind(value: &str) -> ServerResult<OrderKind> {
+fn parse_order_kind(value: &str) -> ServerResult<OrderKindFilter> {
     match value {
-        "bucket" => Ok(OrderKind::Bucket),
-        "sink" => Ok(OrderKind::Sink),
+        "bucket" => Ok(OrderKindFilter::Bucket),
+        "sink" => Ok(OrderKindFilter::Sink),
         _ => Err(ServerError::BadRequest(format!(
             "invalid order kind filter `{value}`"
         ))),
@@ -1031,7 +1095,7 @@ async fn cancel_order(
     Path(id): Path<u32>,
 ) -> ServerResult<Response> {
     router
-        .cancel_order(id)
+        .cancel_order(id)?
         .ok_or_not_found(|| format!("Order {id}"))?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -1125,6 +1189,7 @@ mod tests {
                 outpoint: None,
                 tap_id: None,
             }),
+            sink: None,
             referrer: None,
             created_at_secs: 1_700_000_000.0,
             stats: Stats::new().to_entry(Instant::now()),
@@ -1224,6 +1289,7 @@ mod tests {
         let detail = OrderDetail::from_entry(7, &entry, &connections, Vec::new()).unwrap();
 
         assert_eq!(detail.id, 7);
+        assert_eq!(detail.kind, OrderKind::Bucket);
         assert_eq!(detail.target_hashrate, Some(HashRate::from_hps(50.0)));
         assert_eq!(detail.status, OrderStatus::Expired);
         assert_eq!(detail.created_at, 1_700_000_000);
@@ -1284,6 +1350,7 @@ mod tests {
         let summary = OrderSummary::from_entry(7, &entry, Instant::now()).unwrap();
 
         assert_eq!(summary.id, 7);
+        assert_eq!(summary.kind, OrderKind::Bucket);
         assert_eq!(summary.status, OrderStatus::Fulfilled);
         assert_eq!(summary.endpoint, "bar:3333");
         assert_eq!(summary.requested_hash_days.unwrap().as_f64(), 100.0);
@@ -1434,7 +1501,7 @@ mod tests {
                 "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.worker@bar:3333"
                     .parse()
                     .unwrap(),
-                None,
+                OrderTerms::StaticSink,
                 None,
                 CancellationToken::new(),
                 metatron.clone(),
@@ -1453,8 +1520,16 @@ mod tests {
 
         let merged = merge_summaries(&live, cold, now);
         assert_eq!(
-            merged.iter().map(|summary| summary.id).collect::<Vec<_>>(),
-            [5, 4, 3, 2],
+            merged
+                .iter()
+                .map(|summary| (summary.id, summary.kind))
+                .collect::<Vec<_>>(),
+            [
+                (5, OrderKind::StaticSink),
+                (4, OrderKind::Bucket),
+                (3, OrderKind::StaticSink),
+                (2, OrderKind::Bucket),
+            ],
         );
     }
 
@@ -1473,6 +1548,7 @@ mod tests {
             State(router.router.clone()),
             Json(TapRequest {
                 upstream_target: test_upstream_target(),
+                kind: TapKind::Bucket,
                 referrer: None,
             }),
         )
@@ -1493,6 +1569,7 @@ mod tests {
             State(router.router.clone()),
             Json(TapRequest {
                 upstream_target: second_target,
+                kind: TapKind::Bucket,
                 referrer: None,
             }),
         )
@@ -1656,7 +1733,9 @@ mod tests {
 
         let router = test_router();
         router.wallet().unwrap().mark_synced();
-        let tap = router.add_tap(test_upstream_target(), None).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Bucket, None)
+            .unwrap();
 
         #[track_caller]
         fn case(tap: &Tap, raw: Option<&str>, expected: bool) {
@@ -1668,6 +1747,8 @@ mod tests {
         case(&tap, Some("status=active"), true);
         case(&tap, Some("status=cancelled"), false);
         case(&tap, Some("status=active,cancelled"), true);
+        case(&tap, Some("kind=bucket"), true);
+        case(&tap, Some("kind=sink"), false);
         case(&tap, Some("search=bar"), true);
         case(&tap, Some("search=baz"), false);
         case(&tap, Some("search=0"), true);
@@ -1688,7 +1769,11 @@ mod tests {
         case(&tap, Some("referrer=foo"), false);
 
         let referred_tap = router
-            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .add_tap(
+                test_upstream_target(),
+                TapKind::Bucket,
+                Referrer::parse("foo").unwrap(),
+            )
             .unwrap();
         case(&referred_tap, Some("referrer=foo"), true);
         case(&referred_tap, Some("referrer=bar"), false);
@@ -1696,6 +1781,7 @@ mod tests {
 
         for invalid in [
             "status=unknown",
+            "kind=unknown",
             "cursor=foo",
             "address=not-an-address",
             "referrer=foo.bar",
@@ -1778,6 +1864,7 @@ mod tests {
         let client = reqwest::Client::new();
         let body = TapRequest {
             upstream_target: test_upstream_target(),
+            kind: TapKind::Bucket,
             referrer: None,
         };
 
@@ -1813,6 +1900,195 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_with_admin.status(), StatusCode::NO_CONTENT);
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_tap_api_exposes_fields_and_filters_by_kind() {
+        use crate::router::testkit::*;
+
+        let router = test_router();
+        let wallet = router.wallet().unwrap();
+        wallet.mark_synced();
+        router.set_hash_value(HashValue::from_sats(1_000));
+        router.set_premium_percent(0.0);
+        router.set_height(100);
+
+        let (base, server) =
+            spawn_test_server(router.router.clone(), Some("foo"), Some("bar")).await;
+        let client = reqwest::Client::new();
+        let upstream_target = test_upstream_target();
+
+        let default_tap: TapResponse = client
+            .post(format!("{base}/api/router/tap"))
+            .bearer_auth("foo")
+            .json(&json!({ "upstream_target": upstream_target }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(default_tap.kind, TapKind::Bucket);
+
+        let invalid_kind = client
+            .post(format!("{base}/api/router/tap"))
+            .bearer_auth("foo")
+            .json(&json!({ "upstream_target": upstream_target, "kind": "unknown" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_kind.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let created: TapResponse = client
+            .post(format!("{base}/api/router/tap"))
+            .bearer_auth("foo")
+            .json(&json!({
+                "upstream_target": upstream_target,
+                "kind": "sink",
+                "referrer": "foo",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created.kind, TapKind::Sink);
+        assert_eq!(created.tap_id, 1);
+
+        let address = created.payment_address.clone().assume_checked();
+        let tx1 = wallet.test_receive_unconfirmed_with_salt(&address, Amount::from_sat(100_000), 1);
+        wallet.test_confirm_tx(tx1.clone());
+        wallet.mark_synced();
+        router.process_taps();
+
+        router.set_hash_value(HashValue::from_sats(2_000));
+        let tx2 = wallet.test_receive_unconfirmed_with_salt(&address, Amount::from_sat(100_000), 2);
+        wallet.test_confirm_tx(tx2.clone());
+        wallet.mark_synced();
+        router.process_taps();
+
+        set_delivered_work(
+            &router.metatron(),
+            &router.get_order(0).unwrap(),
+            50.0 * PETA,
+        );
+
+        let detail = json_body::<OrderDetail>(
+            order_detail(ApiAuth, State(router.router.clone()), Path(0))
+                .await
+                .ok()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(detail.kind, OrderKind::FundedSink);
+        assert_eq!(detail.tap_id, Some(1));
+        assert_eq!(detail.referrer.as_deref(), Some("foo"));
+        assert_eq!(detail.end_height, Some(2016));
+        assert_eq!(detail.target_hashrate, None);
+        assert_eq!(detail.hash_price, Some(HashPrice::from_sats(1_000)));
+        assert_eq!(detail.payment_amount, Some(Amount::from_sat(100_000)));
+        assert_eq!(detail.remaining_amount, Some(Amount::from_sat(50_000)));
+        assert_eq!(detail.txids, vec![tx1.compute_txid()]);
+
+        let second_detail = json_body::<OrderDetail>(
+            order_detail(ApiAuth, State(router.router.clone()), Path(1))
+                .await
+                .ok()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(second_detail.hash_price, Some(HashPrice::from_sats(2_000)));
+        assert_eq!(second_detail.txids, vec![tx2.compute_txid()]);
+
+        let sink_taps = json_body::<Vec<TapSummary>>(
+            list_taps(
+                ApiAuth,
+                State(router.router.clone()),
+                RawQuery(Some("kind=sink&referrer=foo".into())),
+            )
+            .await
+            .ok()
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(sink_taps.len(), 1);
+        assert_eq!(sink_taps[0].kind, TapKind::Sink);
+        assert_eq!(sink_taps[0].order_count, 2);
+        assert_eq!(sink_taps[0].referrer.as_deref(), Some("foo"));
+
+        router.set_height(2016);
+        router.rollover_sinks();
+        router.persist().unwrap();
+        router.retire_orders();
+        assert!(router.get_order(0).is_none());
+
+        let cold_detail = json_body::<OrderDetail>(
+            order_detail(ApiAuth, State(router.router.clone()), Path(0))
+                .await
+                .ok()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cold_detail.kind, OrderKind::FundedSink);
+        assert_eq!(cold_detail.end_height, Some(2016));
+        assert_eq!(cold_detail.remaining_amount, Some(Amount::ZERO));
+        assert_eq!(cold_detail.referrer.as_deref(), Some("foo"));
+        assert_eq!(cold_detail.txids, vec![tx1.compute_txid()]);
+
+        let rolled_detail = json_body::<OrderDetail>(
+            order_detail(ApiAuth, State(router.router.clone()), Path(2))
+                .await
+                .ok()
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(rolled_detail.kind, OrderKind::FundedSink);
+        assert_eq!(rolled_detail.parent_order_id, Some(0));
+        assert_eq!(
+            rolled_detail.remaining_amount,
+            Some(Amount::from_sat(50_000))
+        );
+        assert_eq!(rolled_detail.referrer.as_deref(), Some("foo"));
+        assert!(rolled_detail.txids.is_empty());
+
+        let rolling_order = router.get_order(2).unwrap();
+        let rolling_guard = rolling_order.begin_rollover().unwrap();
+        let conflict = client
+            .post(format!("{base}/api/router/order/2/cancel"))
+            .bearer_auth("bar")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        drop(rolling_guard);
+
+        for query in [
+            "kind=sink&tap_id=1&referrer=foo".to_string(),
+            format!("kind=sink&address={address}"),
+        ] {
+            let orders = json_body::<Vec<OrderSummary>>(
+                list_orders(ApiAuth, State(router.router.clone()), RawQuery(Some(query)))
+                    .await
+                    .ok()
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                orders
+                    .iter()
+                    .map(|order| (order.id, order.referrer.as_deref()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (3, Some("foo")),
+                    (2, Some("foo")),
+                    (1, Some("foo")),
+                    (0, Some("foo")),
+                ],
+            );
+        }
 
         server.abort();
     }
@@ -1941,7 +2217,7 @@ mod tests {
             ),
         ] {
             let detail: serde_json::Value = get(&path).await.unwrap().json().await.unwrap();
-            assert_eq!(detail["referrer"], expected, "path: {path}");
+            assert_eq!(detail.get("referrer"), Some(&expected), "path: {path}");
         }
 
         let tap_address = referred_tap.payment_address.assume_checked();

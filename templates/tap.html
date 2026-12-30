@@ -3,6 +3,7 @@
     <h2>Tap</h2>
     <div class=row><span>ID</span><span data-value=id></span></div>
     <div class=row><span>Status</span><span id=status></span></div>
+    <div class=row><span>Kind</span><span id=kind></span></div>
     <div class=row><span>Endpoint</span><span data-value=upstream_target.endpoint></span></div>
     <div class=row><span>Username</span><span data-value=upstream_target.username data-format=username class=copyable></span></div>
     <div class=row><span>Payment Address</span><span data-value=payment_address data-format=address class=copyable></span></div>
@@ -41,7 +42,7 @@
 <div id=cancel-overlay class="confirm-overlay hidden">
   <div class=confirm-modal>
     <h2>Cancel Tap</h2>
-    <p>This tap will be cancelled and cannot be resumed. Future deposits to its payment address will be flagged for review.</p>
+    <p id=cancel-desc>This tap will be cancelled and cannot be resumed. Future deposits to its payment address will be flagged for review.</p>
     <div class=modal-buttons>
       <button id=cancel-dismiss>Cancel</button>
       <button id=cancel-confirm>Confirm</button>
@@ -96,6 +97,10 @@ async function refresh(signal) {
 
   set('status', formatStatus(data.status));
   setClass('status', statusClass(data.status));
+  set('kind', formatStatus(data.kind));
+  set('cancel-desc', data.kind === 'sink'
+    ? 'This tap will be cancelled and cannot be resumed. Existing orders will stop rolling over at the next difficulty adjustment, and future deposits will be flagged for review.'
+    : 'This tap will be cancelled and cannot be resumed. Future deposits to its payment address will be flagged for review.');
   set('orders_count', (data.orders || []).length);
 
   applyData(data);

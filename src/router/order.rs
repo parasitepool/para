@@ -52,6 +52,70 @@ pub(crate) struct Lifecycle {
     pub(crate) status: OrderStatus,
     pub(crate) review: Review,
     pub(crate) dirty: bool,
+    pub(crate) rolling_over: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TerminateOutcome {
+    Transitioned,
+    Ignored,
+    RollingOver,
+}
+
+pub(crate) struct RolloverGuard<'a> {
+    order: &'a Order,
+    committed: bool,
+}
+
+impl RolloverGuard<'_> {
+    pub(crate) fn commit_fulfilled(self, persisted_review: Review) {
+        self.commit(OrderStatus::Fulfilled, false, persisted_review);
+    }
+
+    pub(crate) fn commit_cancelled_flagged(self, persisted_review: Review) {
+        self.commit(OrderStatus::Cancelled, true, persisted_review);
+    }
+
+    fn commit(mut self, status: OrderStatus, flag: bool, persisted_review: Review) {
+        let (previous, flagged) = {
+            let mut lifecycle = self.order.lifecycle.lock();
+            let previous = lifecycle.status;
+            lifecycle.status = status;
+            let flagged = if flag && lifecycle.review == Review::Clean {
+                lifecycle.review = Review::Flagged;
+                true
+            } else {
+                false
+            };
+            lifecycle.dirty = lifecycle.review != persisted_review;
+            lifecycle.rolling_over = false;
+            (previous, flagged)
+        };
+
+        self.committed = true;
+
+        info!(
+            "Order {} at {} transitioned from {:?} to {:?}",
+            self.order.id, self.order.upstream_target, previous, status,
+        );
+
+        if flagged {
+            warn!(
+                "Order {} at {} flagged for review",
+                self.order.id, self.order.upstream_target,
+            );
+        }
+
+        self.order.cancel.cancel();
+    }
+}
+
+impl Drop for RolloverGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.order.lifecycle.lock().rolling_over = false;
+        }
+    }
 }
 
 pub struct Payment {
@@ -123,6 +187,58 @@ impl Terms {
     }
 }
 
+pub(crate) fn remaining_amount(amount: Amount, target: HashDays, delivered: HashWork) -> Amount {
+    let target = target.as_f64();
+    let delivered = delivered.to_hash_days().as_f64();
+
+    if target <= 0.0 || delivered >= target {
+        return Amount::ZERO;
+    }
+
+    if delivered <= 0.0 {
+        return amount;
+    }
+
+    let fraction = (1.0 - delivered / target).clamp(0.0, 1.0);
+    Amount::from_sat((amount.to_sat() as f64 * fraction).floor() as u64)
+}
+
+pub struct SinkTerms {
+    pub(crate) tap_id: u32,
+    pub(crate) address: Address,
+    pub(crate) derivation_index: u32,
+    pub(crate) amount: Amount,
+    pub(crate) target: HashDays,
+    pub(crate) created_at_height: u32,
+    pub(crate) end_height: u32,
+    pub(crate) outpoint: OutPoint,
+    pub(crate) parent_order_id: Option<u32>,
+}
+
+impl SinkTerms {
+    pub(crate) fn hash_price(&self) -> HashPrice {
+        HashPrice::from_total(self.amount, self.target)
+    }
+
+    pub(crate) fn remaining_amount(&self, delivered: HashWork) -> Amount {
+        remaining_amount(self.amount, self.target, delivered)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderKind {
+    Bucket,
+    FundedSink,
+    StaticSink,
+}
+
+pub enum OrderTerms {
+    StaticSink,
+    Bucket(Terms),
+    FundedSink(SinkTerms),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Trim {
     pub(crate) sessions: Vec<SessionDetail>,
@@ -133,6 +249,15 @@ impl Trim {
         self.sessions
             .iter()
             .fold(HashRate::ZERO, |sum, detail| sum + detail.hashrate)
+    }
+}
+
+impl Add for Trim {
+    type Output = Self;
+
+    fn add(mut self, rhs: Self) -> Self {
+        self += rhs;
+        self
     }
 }
 
@@ -156,7 +281,7 @@ pub(crate) struct SessionRegistration {
 pub struct Order {
     pub(crate) id: u32,
     pub(crate) upstream_target: UpstreamTarget,
-    pub(crate) terms: Option<Terms>,
+    pub(crate) terms: OrderTerms,
     pub(crate) referrer: Option<Referrer>,
     pub(crate) upstream: Mutex<Option<Arc<Upstream>>>,
     pub(crate) allocator: OnceLock<Arc<EnonceAllocator>>,
@@ -171,7 +296,7 @@ impl Order {
     pub(crate) fn new(
         id: u32,
         upstream_target: UpstreamTarget,
-        terms: Option<Terms>,
+        terms: OrderTerms,
         referrer: Option<Referrer>,
         cancel: CancellationToken,
         metatron: Arc<Metatron>,
@@ -189,6 +314,7 @@ impl Order {
                 status: OrderStatus::Pending,
                 review: Review::Clean,
                 dirty: true,
+                rolling_over: false,
             }),
             created_at: now,
             cancel,
@@ -201,14 +327,10 @@ impl Order {
         let now = Instant::now();
         let lifecycle = self.lifecycle();
 
-        entry::OrderEntry {
-            status: lifecycle.status,
-            review: lifecycle.review,
-            upstream_target: self.upstream_target.clone(),
-            bucket: self
-                .terms
-                .as_ref()
-                .map(|Terms { payment, bucket }| entry::BucketEntry {
+        let (bucket, sink) = match &self.terms {
+            OrderTerms::StaticSink => (None, None),
+            OrderTerms::Bucket(Terms { payment, bucket }) => (
+                Some(entry::BucketEntry {
                     target: bucket.target,
                     hash_rate: bucket.hash_rate,
                     address: payment.address.as_unchecked().clone(),
@@ -218,6 +340,30 @@ impl Order {
                     outpoint: payment.outpoint,
                     tap_id: payment.tap_id,
                 }),
+                None,
+            ),
+            OrderTerms::FundedSink(sink) => (
+                None,
+                Some(entry::SinkEntry {
+                    tap_id: sink.tap_id,
+                    address: sink.address.as_unchecked().clone(),
+                    derivation_index: sink.derivation_index,
+                    amount_sat: sink.amount.to_sat(),
+                    target: sink.target,
+                    created_at_height: sink.created_at_height,
+                    end_height: sink.end_height,
+                    outpoint: sink.outpoint,
+                    parent_order_id: sink.parent_order_id,
+                }),
+            ),
+        };
+
+        entry::OrderEntry {
+            status: lifecycle.status,
+            review: lifecycle.review,
+            upstream_target: self.upstream_target.clone(),
+            bucket,
+            sink,
             referrer: self.referrer().map(str::to_string),
             created_at_secs: epoch::instant_to_epoch_secs(self.created_at, now),
             stats: self.stats().to_entry(now),
@@ -233,29 +379,50 @@ impl Order {
     ) -> Result<Arc<Self>> {
         let stats = Stats::from_entry(order_entry.stats)?;
 
-        let terms = order_entry
-            .bucket
-            .as_ref()
-            .map(|bucket| -> Result<Terms> {
-                let address = bucket
-                    .address
-                    .clone()
-                    .require_network(network)
-                    .with_context(|| format!("restore order {id} payment address"))?;
+        ensure!(
+            !(order_entry.bucket.is_some() && order_entry.sink.is_some()),
+            "order {id} has both bucket and sink terms",
+        );
 
-                Ok(Terms {
-                    payment: Payment {
-                        address,
-                        derivation_index: bucket.derivation_index,
-                        amount: Amount::from_sat(bucket.amount_sat),
-                        created_at_height: bucket.created_at_height,
-                        outpoint: bucket.outpoint,
-                        tap_id: bucket.tap_id,
-                    },
-                    bucket: bucket.into(),
-                })
+        let terms = if let Some(bucket) = &order_entry.bucket {
+            let address = bucket
+                .address
+                .clone()
+                .require_network(network)
+                .with_context(|| format!("restore order {id} payment address"))?;
+
+            OrderTerms::Bucket(Terms {
+                payment: Payment {
+                    address,
+                    derivation_index: bucket.derivation_index,
+                    amount: Amount::from_sat(bucket.amount_sat),
+                    created_at_height: bucket.created_at_height,
+                    outpoint: bucket.outpoint,
+                    tap_id: bucket.tap_id,
+                },
+                bucket: bucket.into(),
             })
-            .transpose()?;
+        } else if let Some(sink) = &order_entry.sink {
+            let address = sink
+                .address
+                .clone()
+                .require_network(network)
+                .with_context(|| format!("restore order {id} sink payment address"))?;
+
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: sink.tap_id,
+                address,
+                derivation_index: sink.derivation_index,
+                amount: Amount::from_sat(sink.amount_sat),
+                target: sink.target,
+                created_at_height: sink.created_at_height,
+                end_height: sink.end_height,
+                outpoint: sink.outpoint,
+                parent_order_id: sink.parent_order_id,
+            })
+        } else {
+            OrderTerms::StaticSink
+        };
 
         metatron.restore_order_stats(id, stats);
 
@@ -270,6 +437,7 @@ impl Order {
                 status: order_entry.status,
                 review: order_entry.review,
                 dirty: false,
+                rolling_over: false,
             }),
             created_at: epoch::epoch_secs_to_instant(order_entry.created_at_secs),
             cancel,
@@ -320,7 +488,7 @@ impl Order {
     pub(crate) fn activate(&self) -> Result {
         let mut lifecycle = self.lifecycle.lock();
 
-        if lifecycle.status.is_terminal() {
+        if lifecycle.status.is_terminal() || lifecycle.rolling_over {
             bail!(
                 "order in unexpected status {:?} during activation",
                 lifecycle.status
@@ -334,16 +502,42 @@ impl Order {
         Ok(())
     }
 
-    pub(crate) fn terminate(&self, status: OrderStatus) {
+    pub(crate) fn begin_rollover(&self) -> Option<RolloverGuard<'_>> {
+        {
+            let mut lifecycle = self.lifecycle.lock();
+
+            if lifecycle.status.is_terminal()
+                || lifecycle.rolling_over
+                || lifecycle.review == Review::Flagged
+            {
+                return None;
+            }
+
+            lifecycle.rolling_over = true;
+        }
+
+        self.cancel_all_sessions();
+
+        Some(RolloverGuard {
+            order: self,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn terminate(&self, status: OrderStatus) -> TerminateOutcome {
         if !status.is_terminal() {
-            return;
+            return TerminateOutcome::Ignored;
         }
 
         let previous = {
             let mut lifecycle = self.lifecycle.lock();
 
             if lifecycle.status.is_terminal() {
-                return;
+                return TerminateOutcome::Ignored;
+            }
+
+            if lifecycle.rolling_over {
+                return TerminateOutcome::RollingOver;
             }
 
             let previous = lifecycle.status;
@@ -358,6 +552,8 @@ impl Order {
         );
 
         self.cancel.cancel();
+
+        TerminateOutcome::Transitioned
     }
 
     #[cfg(test)]
@@ -418,16 +614,103 @@ impl Order {
         cleared
     }
 
+    pub(crate) fn kind(&self) -> OrderKind {
+        match self.terms {
+            OrderTerms::Bucket(_) => OrderKind::Bucket,
+            OrderTerms::FundedSink(_) => OrderKind::FundedSink,
+            OrderTerms::StaticSink => OrderKind::StaticSink,
+        }
+    }
+
     pub(crate) fn is_sink(&self) -> bool {
-        self.terms.is_none()
+        matches!(
+            self.terms,
+            OrderTerms::StaticSink | OrderTerms::FundedSink(_)
+        )
+    }
+
+    pub(crate) fn is_static_sink(&self) -> bool {
+        matches!(self.terms, OrderTerms::StaticSink)
+    }
+
+    pub(crate) fn is_funded_sink(&self) -> bool {
+        matches!(self.terms, OrderTerms::FundedSink(_))
+    }
+
+    pub(crate) fn bucket_terms(&self) -> Option<&Terms> {
+        match &self.terms {
+            OrderTerms::Bucket(terms) => Some(terms),
+            _ => None,
+        }
     }
 
     pub(crate) fn payment(&self) -> Option<&Payment> {
-        self.terms.as_ref().map(|terms| &terms.payment)
+        self.bucket_terms().map(|terms| &terms.payment)
     }
 
     pub(crate) fn bucket(&self) -> Option<Bucket> {
-        self.terms.as_ref().map(|terms| terms.bucket)
+        self.bucket_terms().map(|terms| terms.bucket)
+    }
+
+    pub(crate) fn sink(&self) -> Option<&SinkTerms> {
+        match &self.terms {
+            OrderTerms::FundedSink(sink) => Some(sink),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tap_id(&self) -> Option<u32> {
+        match &self.terms {
+            OrderTerms::Bucket(terms) => terms.payment.tap_id,
+            OrderTerms::FundedSink(sink) => Some(sink.tap_id),
+            OrderTerms::StaticSink => None,
+        }
+    }
+
+    pub(crate) fn payment_address(&self) -> Option<&Address> {
+        match &self.terms {
+            OrderTerms::Bucket(terms) => Some(&terms.payment.address),
+            OrderTerms::FundedSink(sink) => Some(&sink.address),
+            OrderTerms::StaticSink => None,
+        }
+    }
+
+    pub(crate) fn payment_amount(&self) -> Option<Amount> {
+        match &self.terms {
+            OrderTerms::Bucket(terms) => Some(terms.payment.amount),
+            OrderTerms::FundedSink(sink) => Some(sink.amount),
+            OrderTerms::StaticSink => None,
+        }
+    }
+
+    pub(crate) fn created_at_height(&self) -> Option<u32> {
+        match &self.terms {
+            OrderTerms::Bucket(terms) => Some(terms.payment.created_at_height),
+            OrderTerms::FundedSink(sink) => Some(sink.created_at_height),
+            OrderTerms::StaticSink => None,
+        }
+    }
+
+    pub(crate) fn end_height(&self) -> Option<u32> {
+        self.sink().map(|sink| sink.end_height)
+    }
+
+    pub(crate) fn parent_order_id(&self) -> Option<u32> {
+        self.sink().and_then(|sink| sink.parent_order_id)
+    }
+
+    pub(crate) fn remaining_amount(
+        &self,
+        lifecycle: Lifecycle,
+        delivered: HashWork,
+    ) -> Option<Amount> {
+        let sink = self.sink()?;
+
+        Some(if lifecycle.status == OrderStatus::Fulfilled {
+            Amount::ZERO
+        } else {
+            sink.remaining_amount(delivered)
+        })
     }
 
     pub(crate) fn referrer(&self) -> Option<&str> {
@@ -435,11 +718,19 @@ impl Order {
     }
 
     pub(crate) fn hash_price(&self) -> Option<HashPrice> {
-        self.terms.as_ref().map(Terms::hash_price)
+        match &self.terms {
+            OrderTerms::Bucket(terms) => Some(terms.hash_price()),
+            OrderTerms::FundedSink(sink) => Some(sink.hash_price()),
+            OrderTerms::StaticSink => None,
+        }
     }
 
     pub(crate) fn target(&self) -> Option<HashDays> {
-        self.bucket().map(|bucket| bucket.target)
+        match &self.terms {
+            OrderTerms::Bucket(terms) => Some(terms.bucket.target),
+            OrderTerms::FundedSink(sink) => Some(sink.target),
+            OrderTerms::StaticSink => None,
+        }
     }
 
     pub(crate) fn target_hashrate(&self) -> Option<HashRate> {
@@ -552,10 +843,13 @@ impl Order {
     }
 
     pub(crate) fn is_routable(&self) -> bool {
-        self.status() == OrderStatus::Active
+        let lifecycle = self.lifecycle();
+
+        lifecycle.status == OrderStatus::Active
+            && !lifecycle.rolling_over
             && self.has_connected_upstream()
             && self.has_enonce_capacity()
-            && (self.is_sink() || !self.is_fulfilled())
+            && !self.is_fulfilled()
     }
 
     pub(crate) fn hashrate_deficit(&self, now: Instant) -> HashRate {
@@ -714,7 +1008,9 @@ impl Order {
             self.allocator
                 .set(allocator)
                 .map_err(|_| anyhow!("allocator already initialized"))?;
+        }
 
+        if self.status() != OrderStatus::Active {
             self.activate()?;
         }
 
@@ -758,17 +1054,20 @@ mod tests {
     }
 
     fn test_bucket_order(metatron: &Arc<Metatron>, bucket: Option<Bucket>) -> Arc<Order> {
-        let terms = bucket.map(|bucket| Terms {
-            payment: Payment {
-                address: test_address(),
-                derivation_index: 0,
-                amount: Amount::from_sat(1000),
-                created_at_height: 0,
-                outpoint: None,
-                tap_id: None,
-            },
-            bucket,
-        });
+        let terms = match bucket {
+            Some(bucket) => OrderTerms::Bucket(Terms {
+                payment: Payment {
+                    address: test_address(),
+                    derivation_index: 0,
+                    amount: Amount::from_sat(1000),
+                    created_at_height: 0,
+                    outpoint: None,
+                    tap_id: None,
+                },
+                bucket,
+            }),
+            None => OrderTerms::StaticSink,
+        };
         Order::new(
             0,
             "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.worker@bar:3333"
@@ -1437,7 +1736,7 @@ mod tests {
             "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.worker@bar:3333"
                 .parse()
                 .unwrap(),
-            None,
+            OrderTerms::StaticSink,
             Referrer::parse("foo").unwrap(),
             CancellationToken::new(),
             metatron.clone(),
@@ -1464,8 +1763,321 @@ mod tests {
         let sink = test_order(&metatron, None);
 
         assert!(sink.is_sink());
-        assert!(sink.terms.is_none());
+        assert!(sink.is_static_sink());
+        assert!(!sink.is_funded_sink());
         assert!(sink.to_entry().bucket.is_none());
+        assert!(sink.to_entry().sink.is_none());
+    }
+
+    #[test]
+    fn sink_remaining_amount_cases() {
+        #[track_caller]
+        fn case(amount_sat: u64, target_phd: f64, delivered_phd: f64, expected_sats: u64) {
+            let amount = Amount::from_sat(amount_sat);
+            let target = HashDays::new(target_phd * PETA).unwrap();
+            let delivered = HashDays::new(delivered_phd * PETA).unwrap().to_hash_work();
+            assert_eq!(
+                remaining_amount(amount, target, delivered),
+                Amount::from_sat(expected_sats),
+            );
+        }
+
+        case(100_000, 100.0, 0.0, 100_000);
+        case(100_000, 100.0, 25.0, 75_000);
+        case(100_000, 100.0, 50.0, 50_000);
+        case(100_000, 100.0, 100.0, 0);
+        case(100_000, 100.0, 150.0, 0);
+        case(100_000, 0.0, 0.0, 0);
+        case(100, 3.0, 1.0, 66);
+        case(1_000, 1_000.0, 999.5, 0);
+    }
+
+    #[test]
+    fn order_kind_serde() {
+        #[track_caller]
+        fn case(kind: OrderKind, expected: &str) {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<OrderKind>(expected).unwrap(), kind);
+        }
+
+        case(OrderKind::Bucket, "\"bucket\"");
+        case(OrderKind::FundedSink, "\"funded_sink\"");
+        case(OrderKind::StaticSink, "\"static_sink\"");
+    }
+
+    #[test]
+    fn funded_sink_round_trips_and_rejects_mixed_entry() {
+        let (metatron, _dir) = Metatron::test();
+        let metatron = Arc::new(metatron);
+        let outpoint = OutPoint {
+            txid: Txid::from_byte_array([3; 32]),
+            vout: 1,
+        };
+        let target = HashDays::new(50.0 * PETA).unwrap();
+        let order = Order::new(
+            7,
+            "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
+                .parse()
+                .unwrap(),
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: 2,
+                address: test_address(),
+                derivation_index: 4,
+                amount: Amount::from_sat(50_000),
+                target,
+                created_at_height: 100,
+                end_height: 2016,
+                outpoint,
+                parent_order_id: None,
+            }),
+            Referrer::parse("foo").unwrap(),
+            CancellationToken::new(),
+            metatron.clone(),
+        );
+
+        assert_eq!(order.kind(), OrderKind::FundedSink);
+        assert!(order.is_sink());
+        assert!(order.is_funded_sink());
+        assert!(!order.is_static_sink());
+        assert_eq!(order.target(), Some(target));
+        assert_eq!(order.target_hashrate(), None);
+        assert_eq!(order.hash_price(), Some(HashPrice::from_sats(1_000)));
+        assert_eq!(order.end_height(), Some(2016));
+        assert_eq!(order.parent_order_id(), None);
+        assert_eq!(order.sink().unwrap().outpoint, outpoint);
+        assert_eq!(
+            order.remaining_amount(order.lifecycle(), order.delivered_work()),
+            Some(Amount::from_sat(50_000)),
+        );
+
+        let restored = Order::restore(
+            7,
+            order.to_entry(),
+            Network::Testnet,
+            CancellationToken::new(),
+            metatron.clone(),
+        )
+        .unwrap();
+
+        assert!(restored.is_funded_sink());
+        assert_eq!(restored.target(), Some(target));
+        assert_eq!(restored.end_height(), Some(2016));
+        assert_eq!(restored.parent_order_id(), None);
+        assert_eq!(restored.sink().unwrap().outpoint, outpoint);
+        assert_eq!(restored.tap_id(), Some(2));
+        assert_eq!(restored.referrer(), Some("foo"));
+
+        restored.force_status(OrderStatus::Fulfilled);
+        assert_eq!(
+            restored.remaining_amount(restored.lifecycle(), restored.delivered_work()),
+            Some(Amount::ZERO),
+        );
+        assert_eq!(
+            restored
+                .to_entry()
+                .remaining_amount(restored.delivered_work()),
+            Some(Amount::ZERO),
+        );
+
+        let mut mixed = test_order(&metatron, Some(HashDays::new(10.0).unwrap())).to_entry();
+        mixed.sink = order.to_entry().sink;
+        assert!(
+            Order::restore(
+                9,
+                mixed,
+                Network::Testnet,
+                CancellationToken::new(),
+                metatron
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rollover_guard_blocks_routing_activation_and_termination_until_commit_or_abort() {
+        let (metatron, _dir) = Metatron::test();
+        let metatron = Arc::new(metatron);
+        let order = test_order(&metatron, Some(HashDays::new(100.0).unwrap()));
+        order.force_status(OrderStatus::Active);
+        connect_upstream(&order, &metatron);
+        let session_cancel = register_session(&metatron, &order, "deadbeef", 10.0);
+
+        assert!(order.is_routable());
+
+        {
+            let guard = order.begin_rollover().unwrap();
+            assert!(session_cancel.is_cancelled());
+            assert!(!order.is_routable());
+            assert!(order.begin_rollover().is_none());
+            assert!(order.activate().is_err());
+
+            assert_eq!(
+                order.terminate(OrderStatus::Cancelled),
+                TerminateOutcome::RollingOver,
+            );
+            assert_eq!(order.status(), OrderStatus::Active);
+
+            drop(guard);
+        }
+
+        assert!(order.is_routable());
+
+        let guard = order.begin_rollover().unwrap();
+        guard.commit_cancelled_flagged(Review::Flagged);
+        assert_eq!(order.status(), OrderStatus::Cancelled);
+        assert!(order.is_flagged());
+        assert!(!order.lifecycle().dirty);
+        assert!(order.cancel.is_cancelled());
+        assert!(order.begin_rollover().is_none());
+        assert_eq!(
+            order.terminate(OrderStatus::Cancelled),
+            TerminateOutcome::Ignored,
+        );
+    }
+
+    #[test]
+    fn rollover_guard_skips_flagged_preserves_cleared_and_marks_dirty_on_concurrent_review() {
+        let (metatron, _dir) = Metatron::test();
+        let metatron = Arc::new(metatron);
+
+        let flagged = test_order(&metatron, Some(HashDays::new(100.0).unwrap()));
+        flagged.force_status(OrderStatus::Active);
+        flagged.set_flagged();
+        assert!(flagged.begin_rollover().is_none());
+
+        assert!(flagged.set_cleared());
+        let guard = flagged.begin_rollover().unwrap();
+        guard.commit_cancelled_flagged(Review::Cleared);
+        assert_eq!(flagged.status(), OrderStatus::Cancelled);
+        assert!(flagged.is_cleared());
+        assert!(!flagged.lifecycle().dirty);
+
+        let concurrent = test_order(&metatron, Some(HashDays::new(100.0).unwrap()));
+        concurrent.force_status(OrderStatus::Active);
+        let guard = concurrent.begin_rollover().unwrap();
+        concurrent.set_flagged();
+        guard.commit_fulfilled(Review::Clean);
+        assert_eq!(concurrent.status(), OrderStatus::Fulfilled);
+        assert!(concurrent.is_flagged());
+        assert!(concurrent.lifecycle().dirty);
+    }
+
+    #[tokio::test]
+    async fn connect_activates_on_retry_after_aborted_rollover() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read_half, mut write_half) = socket.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        continue;
+                    };
+                    let id = request["id"].clone();
+                    let response = match request["method"].as_str() {
+                        Some("mining.configure") => {
+                            json!({"id": id, "result": {}, "error": null})
+                        }
+                        Some("mining.subscribe") => json!({
+                            "id": id,
+                            "result": [[["mining.notify", "ae6812eb4cd7735a302a8a9dd95cf71f"]], "08000002", 8],
+                            "error": null,
+                        }),
+                        Some("mining.authorize") => {
+                            write_half
+                                .write_all(
+                                    format!(
+                                        "{}\n",
+                                        json!({"id": id, "result": true, "error": null})
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            write_half
+                                .write_all(
+                                    b"{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[2]}\n",
+                                )
+                                .await
+                                .unwrap();
+                            write_half
+                                .write_all(
+                                    b"{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"bf\",\"4d16b6f85af6e2198f44ae2a6de67f78487ae5611b77c6c0440b921e00000000\",\"01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff20020862062f503253482f04b8864e5008\",\"072f736c7573682f000000000100f2052a010000001976a914d23fcdf86f7e756a64a7a9688ef9903327048ed988ac00000000\",[],\"00000002\",\"1c2ac4af\",\"504e86b9\",false]}\n",
+                                )
+                                .await
+                                .unwrap();
+                            break;
+                        }
+                        _ => continue,
+                    };
+                    write_half
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let (metatron, _dir) = Metatron::test();
+        let metatron = Arc::new(metatron);
+        let tasks = TaskTracker::new();
+        let cancel = CancellationToken::new();
+        let order = Order::new(
+            0,
+            format!("tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@{endpoint}")
+                .parse()
+                .unwrap(),
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: 0,
+                address: test_address(),
+                derivation_index: 0,
+                amount: Amount::from_sat(10_000),
+                target: HashDays::new(100.0).unwrap(),
+                created_at_height: 1,
+                end_height: 2016,
+                outpoint: OutPoint {
+                    txid: Txid::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                parent_order_id: None,
+            }),
+            None,
+            cancel.child_token(),
+            metatron,
+        );
+
+        let guard = order.begin_rollover().unwrap();
+        assert!(
+            order
+                .connect(Duration::from_secs(5), 2, &tasks)
+                .await
+                .is_err()
+        );
+        assert_eq!(order.status(), OrderStatus::Pending);
+        assert!(order.allocator.get().is_some());
+        drop(guard);
+
+        order
+            .connect(Duration::from_secs(5), 2, &tasks)
+            .await
+            .unwrap();
+        assert_eq!(order.status(), OrderStatus::Active);
+        assert!(order.is_routable());
+
+        cancel.cancel();
+        tasks.close();
+        tasks.wait().await;
     }
 
     fn connect_upstream(order: &Order, metatron: &Arc<Metatron>) {

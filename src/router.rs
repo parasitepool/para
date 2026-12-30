@@ -3,6 +3,7 @@ use {
     crate::{
         api::{DownstreamStats, RouterStatus, UpstreamStats, UpstreamTotals, WalletInfo},
         event_sink::Event,
+        hash::price::next_adjustment_height,
     },
     cashier::{Cashier, Refund, RefundTarget},
     control::Control,
@@ -67,8 +68,7 @@ impl Router {
         wallet: Option<Arc<Wallet>>,
         tasks: TaskTracker,
         cancel: CancellationToken,
-        initial_hash_value: HashValue,
-        initial_difficulty_multiplier: f64,
+        price_feed: PriceFeed,
     ) -> Self {
         let halt = settings.halt();
         let pace = settings.pace();
@@ -104,7 +104,7 @@ impl Router {
             taps,
             skipped_tap_outpoints: Mutex::new(HashSet::new()),
             cashier,
-            price_feed: PriceFeed::new(initial_hash_value, initial_difficulty_multiplier),
+            price_feed,
             creation_window: Mutex::new(RateWindow {
                 start: Instant::now(),
                 count: 0,
@@ -131,6 +131,15 @@ impl Router {
 
     pub(crate) fn hash_price(&self) -> HashPrice {
         self.price_feed.hash_price(self.premium_percent())
+    }
+
+    pub(crate) fn sink_snapshot(&self) -> (HashPrice, u64) {
+        self.price_feed.sink_snapshot(self.premium_percent())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_height(&self, height: u64) {
+        self.price_feed.set_height(height);
     }
 
     pub(crate) fn difficulty_multiplier(&self) -> f64 {
@@ -218,16 +227,57 @@ impl Router {
         }
     }
 
+    fn funded_sink_refund_target(
+        status: OrderStatus,
+        parent_order_id: Option<u32>,
+        delivered: HashWork,
+        remaining_amount: Amount,
+        target: RefundTarget,
+    ) -> RouterResult<RefundTarget> {
+        if !status.is_terminal() {
+            return Err(RouterError::OrderNotTerminal { id: target.id });
+        }
+
+        if status == OrderStatus::Fulfilled {
+            return Err(RouterError::OrderFulfilled { id: target.id });
+        }
+
+        if parent_order_id.is_none() && delivered == HashWork::ZERO {
+            return Ok(target);
+        }
+
+        Err(RouterError::ManualRefundRequired {
+            id: target.id,
+            remaining_amount,
+        })
+    }
+
     fn refund_target(&self, id: u32) -> RouterResult<RefundTarget> {
         if let Some(order) = self.book.get_order(id) {
-            let payment = order.payment().ok_or(RouterError::NotABucketOrder { id })?;
-
-            return Ok(RefundTarget {
-                id,
-                derivation_index: payment.derivation_index,
-                outpoint: payment.outpoint,
-                default_destination: order.upstream_target.username().address().clone(),
-            });
+            return match &order.terms {
+                OrderTerms::StaticSink => Err(RouterError::NotABucketOrder { id }),
+                OrderTerms::Bucket(terms) => Ok(RefundTarget {
+                    id,
+                    derivation_index: terms.payment.derivation_index,
+                    outpoint: terms.payment.outpoint,
+                    default_destination: order.upstream_target.username().address().clone(),
+                }),
+                OrderTerms::FundedSink(sink) => {
+                    let delivered = order.delivered_work();
+                    Self::funded_sink_refund_target(
+                        order.status(),
+                        sink.parent_order_id,
+                        delivered,
+                        sink.remaining_amount(delivered),
+                        RefundTarget {
+                            id,
+                            derivation_index: sink.derivation_index,
+                            outpoint: Some(sink.outpoint),
+                            default_destination: order.upstream_target.username().address().clone(),
+                        },
+                    )
+                }
+            };
         }
 
         let entry = self
@@ -235,14 +285,32 @@ impl Router {
             .cold_order(id)
             .ok_or(RouterError::OrderNotFound { id })?;
 
-        let bucket = entry.bucket.ok_or(RouterError::NotABucketOrder { id })?;
+        if let Some(bucket) = entry.bucket {
+            return Ok(RefundTarget {
+                id,
+                derivation_index: bucket.derivation_index,
+                outpoint: bucket.outpoint,
+                default_destination: entry.upstream_target.username().address().clone(),
+            });
+        }
 
-        Ok(RefundTarget {
-            id,
-            derivation_index: bucket.derivation_index,
-            outpoint: bucket.outpoint,
-            default_destination: entry.upstream_target.username().address().clone(),
-        })
+        if let Some(sink) = entry.sink {
+            let delivered = entry.stats.accepted_work + entry.stats.rejected_work;
+            return Self::funded_sink_refund_target(
+                entry.status,
+                sink.parent_order_id,
+                delivered,
+                sink.remaining_amount(delivered),
+                RefundTarget {
+                    id,
+                    derivation_index: sink.derivation_index,
+                    outpoint: Some(sink.outpoint),
+                    default_destination: entry.upstream_target.username().address().clone(),
+                },
+            );
+        }
+
+        Err(RouterError::NotABucketOrder { id })
     }
 
     pub(crate) fn build_refund(
@@ -316,10 +384,16 @@ impl Router {
             .store(premium_percent.to_bits(), Ordering::Relaxed);
     }
 
-    pub(crate) fn cancel_order(&self, id: u32) -> Option<Arc<Order>> {
-        let order = self.book.get_order(id)?;
-        order.terminate(OrderStatus::Cancelled);
-        Some(order)
+    pub(crate) fn cancel_order(&self, id: u32) -> RouterResult<Option<Arc<Order>>> {
+        let Some(order) = self.book.get_order(id) else {
+            return Ok(None);
+        };
+
+        if order.terminate(OrderStatus::Cancelled) == TerminateOutcome::RollingOver {
+            return Err(RouterError::OrderRollingOver { id });
+        }
+
+        Ok(Some(order))
     }
 
     pub(crate) fn clear_order(&self, id: u32) -> Option<Arc<Order>> {
@@ -357,7 +431,7 @@ impl Router {
         let order = Order::new(
             id,
             upstream_target,
-            None,
+            OrderTerms::StaticSink,
             None,
             self.cancel.child_token(),
             self.metatron.clone(),
@@ -371,7 +445,7 @@ impl Router {
 
     pub(crate) fn ensure_sink_order(self: &Arc<Self>, upstream_target: UpstreamTarget) {
         if self.book.live_orders().into_iter().any(|order| {
-            order.is_sink()
+            order.is_static_sink()
                 && !order.status().is_terminal()
                 && order.upstream_target == upstream_target
         }) {
@@ -434,6 +508,7 @@ impl Router {
     pub(crate) fn add_tap(
         self: &Arc<Self>,
         upstream_target: UpstreamTarget,
+        kind: TapKind,
         referrer: Option<Referrer>,
     ) -> RouterResult<Arc<Tap>> {
         self.check_creation_rate_limit()?;
@@ -454,6 +529,7 @@ impl Router {
             wallet.reveal_address_with(|address_info, created_at_height, wallet_delta| {
                 let tap = Tap::new(
                     id,
+                    kind,
                     upstream_target,
                     address_info.address,
                     address_info.index,
@@ -499,7 +575,14 @@ impl Router {
                     continue;
                 }
 
-                let price = self.hash_price();
+                let (price, end_height) = match tap.kind {
+                    TapKind::Bucket => (self.hash_price(), None),
+                    TapKind::Sink => {
+                        let (price, current_height) = self.sink_snapshot();
+                        (price, Some(next_adjustment_height(current_height)))
+                    }
+                };
+
                 let Some(target) = price.hash_days(amount) else {
                     warn!(
                         "Cannot price deposit {amount} ({outpoint}) on tap {} at {price}",
@@ -512,25 +595,38 @@ impl Router {
                     outpoint,
                     || self.book.allocate_id(),
                     |order_id, status, tap_entry| {
-                        let terms = Terms {
-                            payment: Payment {
+                        let terms = match end_height {
+                            None => OrderTerms::Bucket(Terms {
+                                payment: Payment {
+                                    address: tap.address.clone(),
+                                    derivation_index: tap.derivation_index,
+                                    amount,
+                                    created_at_height: height,
+                                    outpoint: Some(outpoint),
+                                    tap_id: Some(tap.id),
+                                },
+                                bucket: Bucket {
+                                    target,
+                                    hash_rate: None,
+                                },
+                            }),
+                            Some(end_height) => OrderTerms::FundedSink(SinkTerms {
+                                tap_id: tap.id,
                                 address: tap.address.clone(),
                                 derivation_index: tap.derivation_index,
                                 amount,
-                                created_at_height: height,
-                                outpoint: Some(outpoint),
-                                tap_id: Some(tap.id),
-                            },
-                            bucket: Bucket {
                                 target,
-                                hash_rate: None,
-                            },
+                                created_at_height: height,
+                                end_height,
+                                outpoint,
+                                parent_order_id: None,
+                            }),
                         };
 
                         let order = Order::new(
                             order_id,
                             tap.upstream_target.clone(),
-                            Some(terms),
+                            terms,
                             tap.referrer.clone(),
                             self.cancel.child_token(),
                             self.metatron.clone(),
@@ -569,6 +665,177 @@ impl Router {
                             tap.id,
                         );
                     }
+                }
+            }
+        }
+    }
+
+    fn finish_sink_without_rollover(
+        &self,
+        order: &Order,
+        mut old_entry: entry::OrderEntry,
+        remaining: Amount,
+        guard: order::RolloverGuard<'_>,
+    ) -> RouterResult<()> {
+        if remaining > Amount::ZERO {
+            old_entry.status = OrderStatus::Cancelled;
+            if old_entry.review == Review::Clean {
+                old_entry.review = Review::Flagged;
+            }
+            let persisted_review = old_entry.review;
+
+            self.metatron
+                .persist_order_entry(order.id, &old_entry)
+                .map_err(|error| RouterError::WalletPersistence { error })?;
+
+            guard.commit_cancelled_flagged(persisted_review);
+        } else {
+            old_entry.status = OrderStatus::Fulfilled;
+            let persisted_review = old_entry.review;
+
+            self.metatron
+                .persist_order_entry(order.id, &old_entry)
+                .map_err(|error| RouterError::WalletPersistence { error })?;
+
+            guard.commit_fulfilled(persisted_review);
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn rollover_sinks(self: &Arc<Self>) {
+        let (new_price, current_height) = self.sink_snapshot();
+
+        for order in self.book.live_orders() {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+
+            let lifecycle = order.lifecycle();
+            if lifecycle.status.is_terminal() || lifecycle.review == Review::Flagged {
+                continue;
+            }
+
+            let Some(sink) = order.sink() else {
+                continue;
+            };
+
+            if current_height < u64::from(sink.end_height) {
+                continue;
+            }
+
+            let Some(tap) = self.taps.get(sink.tap_id) else {
+                warn!(
+                    "Sink order {} references missing tap {}; terminating without rollover",
+                    order.id, sink.tap_id,
+                );
+                let Some(guard) = order.begin_rollover() else {
+                    continue;
+                };
+                let old_entry = order.to_entry();
+                let delivered = old_entry.stats.accepted_work + old_entry.stats.rejected_work;
+                let remaining = sink.remaining_amount(delivered);
+
+                if let Err(err) =
+                    self.finish_sink_without_rollover(&order, old_entry, remaining, guard)
+                {
+                    warn!("Failed to terminate sink order {}: {err}", order.id);
+                }
+                continue;
+            };
+
+            let result = tap.rollover_with(|status, make_entry| {
+                let initial_remaining = sink.remaining_amount(order.delivered_work());
+                if status == TapStatus::Active
+                    && initial_remaining > Amount::ZERO
+                    && new_price.hash_days(initial_remaining).is_none()
+                {
+                    warn!(
+                        "Cannot price rollover {initial_remaining} for sink order {} at {new_price}",
+                        order.id,
+                    );
+                    return Ok(None);
+                }
+
+                let Some(guard) = order.begin_rollover() else {
+                    return Ok(None);
+                };
+
+                let mut old_entry = order.to_entry();
+                let delivered = old_entry.stats.accepted_work + old_entry.stats.rejected_work;
+                let remaining = sink.remaining_amount(delivered);
+
+                if status == TapStatus::Active && remaining > Amount::ZERO {
+                    let Some(new_target) = new_price.hash_days(remaining) else {
+                        warn!(
+                            "Cannot price rollover {remaining} for sink order {} at {new_price}",
+                            order.id,
+                        );
+                        return Ok(None);
+                    };
+
+                    old_entry.status = OrderStatus::Fulfilled;
+                    let persisted_review = old_entry.review;
+
+                    let new_id = self.book.allocate_id()?;
+                    let created_at_height = current_height.min(u64::from(u32::MAX)) as u32;
+                    let end_height = next_adjustment_height(current_height);
+
+                    let new_order = Order::new(
+                        new_id,
+                        order.upstream_target.clone(),
+                        OrderTerms::FundedSink(SinkTerms {
+                            tap_id: tap.id,
+                            address: sink.address.clone(),
+                            derivation_index: sink.derivation_index,
+                            amount: remaining,
+                            target: new_target,
+                            created_at_height,
+                            end_height,
+                            outpoint: sink.outpoint,
+                            parent_order_id: Some(order.id),
+                        }),
+                        tap.referrer.clone(),
+                        self.cancel.child_token(),
+                        self.metatron.clone(),
+                    );
+
+                    new_order.clear_dirty();
+
+                    let tap_entry = make_entry(new_id);
+                    self.metatron
+                        .persist_rollover(
+                            order.id,
+                            &old_entry,
+                            new_id,
+                            &new_order.to_entry(),
+                            tap.id,
+                            &tap_entry,
+                        )
+                        .map_err(|error| RouterError::WalletPersistence { error })?;
+
+                    guard.commit_fulfilled(persisted_review);
+
+                    return Ok(Some((new_id, new_order)));
+                }
+
+                self.finish_sink_without_rollover(&order, old_entry, remaining, guard)?;
+
+                Ok(None)
+            });
+
+            match result {
+                Ok(Some(new_order)) => {
+                    self.book.add(new_order.clone());
+                    info!(
+                        "Rolled over sink order {} into order {} at height {current_height}",
+                        order.id, new_order.id,
+                    );
+                    self.runner.spawn(new_order);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("Failed to roll over sink order {}: {err}", order.id);
                 }
             }
         }
@@ -639,7 +906,7 @@ impl Router {
                 let order = Order::new(
                     id,
                     upstream_target,
-                    Some(terms),
+                    OrderTerms::Bucket(terms),
                     referrer,
                     cancel,
                     metatron.clone(),
@@ -660,10 +927,13 @@ impl Router {
         self.taps
             .restore(self.metatron.store(), self.settings.chain().network())?;
 
-        self.book.restore(sink_orders, &|order| {
-            self.book.add(order.clone());
+        let restored = self.book.restore(sink_orders)?;
+
+        self.rollover_sinks();
+
+        for order in restored {
             self.runner.spawn(order);
-        })?;
+        }
 
         for upstream_target in sink_orders {
             self.ensure_sink_order(upstream_target.clone());
@@ -867,6 +1137,12 @@ impl Router {
 
                         if let Some(bitcoin_client) = &bitcoin_client {
                             router.price_feed.update(bitcoin_client, &router.settings).await;
+                        }
+
+                        if let Err(err) = router.blocking(|router| router.rollover_sinks()).await
+                            && !router.cancel.is_cancelled()
+                        {
+                            warn!("Router rollover error: {err}");
                         }
 
                         if let Err(err) = router.persist_blocking().await {
@@ -1450,7 +1726,7 @@ mod tests {
         let order = Order::new(
             0,
             test_upstream_target(),
-            None,
+            OrderTerms::StaticSink,
             None,
             router.cancel.child_token(),
             router.metatron.clone(),
@@ -1474,7 +1750,7 @@ mod tests {
         let order = Order::new(
             0,
             test_upstream_target(),
-            Some(Terms {
+            OrderTerms::Bucket(Terms {
                 payment: Payment {
                     address: test_address(),
                     derivation_index: 0,
@@ -1506,7 +1782,7 @@ mod tests {
         let order = Order::new(
             0,
             test_upstream_target(),
-            Some(Terms {
+            OrderTerms::Bucket(Terms {
                 payment: Payment {
                     address: test_address(),
                     derivation_index: 0,
@@ -1558,7 +1834,7 @@ mod tests {
         let order = Order::new(
             0,
             upstream_target,
-            Some(Terms {
+            OrderTerms::Bucket(Terms {
                 payment: Payment {
                     address: test_address(),
                     derivation_index: 0,
@@ -1633,7 +1909,7 @@ mod tests {
         let kept_sink = Order::new(
             5,
             test_upstream_target(),
-            None,
+            OrderTerms::StaticSink,
             None,
             CancellationToken::new(),
             metatron.clone(),
@@ -1652,8 +1928,7 @@ mod tests {
             None,
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         router.restore(&[test_upstream_target()]).unwrap();
@@ -1689,8 +1964,7 @@ mod tests {
             None,
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         router.restore(&[]).unwrap();
@@ -1722,8 +1996,7 @@ mod tests {
             None,
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         router.restore(std::slice::from_ref(&target)).unwrap();
@@ -1994,8 +2267,7 @@ mod tests {
             Some(wallet),
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         let order = add_test_bucket_order(&router);
@@ -2046,15 +2318,14 @@ mod tests {
             Some(wallet),
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(1),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
         ));
 
         let first = add_test_bucket_order(&router);
         let first_index = first.payment().unwrap().derivation_index;
         router.persist().unwrap();
 
-        router.cancel_order(first.id).unwrap();
+        router.cancel_order(first.id).unwrap().unwrap();
         drop(first);
         router.persist().unwrap();
         router.tasks.close();
@@ -2075,8 +2346,7 @@ mod tests {
                 Some(wallet),
                 TaskTracker::new(),
                 CancellationToken::new(),
-                HashValue::from_sats(1),
-                1.0,
+                PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
             )),
             _wallet: None,
             _directory: None,
@@ -2403,13 +2673,13 @@ mod tests {
     async fn add_tap_validates_wallet_sync_halt_and_persists() {
         let without_wallet = test_router_with_wallet(None);
         assert!(matches!(
-            without_wallet.add_tap(test_upstream_target(), None),
+            without_wallet.add_tap(test_upstream_target(), TapKind::Bucket, None),
             Err(RouterError::WalletRequired),
         ));
 
         let router = test_router();
         assert!(matches!(
-            router.add_tap(test_upstream_target(), None),
+            router.add_tap(test_upstream_target(), TapKind::Bucket, None),
             Err(RouterError::WalletSyncing),
         ));
 
@@ -2418,12 +2688,14 @@ mod tests {
 
         router.set_halt(true);
         assert!(matches!(
-            router.add_tap(test_upstream_target(), None),
+            router.add_tap(test_upstream_target(), TapKind::Bucket, None),
             Err(RouterError::Halted),
         ));
 
         router.set_halt(false);
-        let tap = router.add_tap(test_upstream_target(), None).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Bucket, None)
+            .unwrap();
         assert_eq!(tap.id, 0);
         assert_eq!(tap.status(), TapStatus::Active);
         assert_eq!(
@@ -2442,7 +2714,11 @@ mod tests {
         router.set_premium_percent(0.0);
 
         let tap = router
-            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .add_tap(
+                test_upstream_target(),
+                TapKind::Bucket,
+                Referrer::parse("foo").unwrap(),
+            )
             .unwrap();
 
         let tx1 =
@@ -2505,7 +2781,9 @@ mod tests {
         router.set_hash_value(HashValue::from_sats(100));
         router.set_premium_percent(0.0);
 
-        let tap = router.add_tap(test_upstream_target(), None).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Bucket, None)
+            .unwrap();
 
         router.set_halt(true);
         router.set_capacity_work(HashDays::new(0.0).unwrap());
@@ -2541,7 +2819,11 @@ mod tests {
         router.set_premium_percent(0.0);
 
         let tap = router
-            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .add_tap(
+                test_upstream_target(),
+                TapKind::Bucket,
+                Referrer::parse("foo").unwrap(),
+            )
             .unwrap();
 
         let tx1 =
@@ -2602,13 +2884,16 @@ mod tests {
             Some(wallet.clone()),
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(100),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(100), 1.0, 1),
         ));
 
         wallet.mark_synced();
         let tap = router
-            .add_tap(test_upstream_target(), Referrer::parse("foo").unwrap())
+            .add_tap(
+                test_upstream_target(),
+                TapKind::Bucket,
+                Referrer::parse("foo").unwrap(),
+            )
             .unwrap();
         let tap_address = tap.address.clone();
 
@@ -2639,8 +2924,7 @@ mod tests {
             Some(wallet.clone()),
             TaskTracker::new(),
             CancellationToken::new(),
-            HashValue::from_sats(100),
-            1.0,
+            PriceFeed::new(HashValue::from_sats(100), 1.0, 1),
         ));
 
         restarted.restore(&[]).unwrap();
@@ -2675,7 +2959,9 @@ mod tests {
         let wallet = router.wallet.clone().unwrap();
         wallet.mark_synced();
 
-        let tap = router.add_tap(test_upstream_target(), None).unwrap();
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Bucket, None)
+            .unwrap();
         let confirmed_tx =
             wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(10_000), 1);
         let confirmed_outpoint = OutPoint {
@@ -2724,5 +3010,688 @@ mod tests {
 
         assert!(!intact.is_flagged());
         assert!(vanished.is_flagged());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_tap_spawns_atomic_orders_rolls_over_and_refunds_unworked_utxos() {
+        let router = test_router();
+        let wallet = router.wallet.clone().unwrap();
+        wallet.mark_synced();
+        router.set_hash_value(HashValue::from_sats(1_000));
+        router.set_premium_percent(0.0);
+        router.set_difficulty_multiplier(2.0);
+        router.set_height(100);
+
+        let tap = router
+            .add_tap(
+                test_upstream_target(),
+                TapKind::Sink,
+                Referrer::parse("foo").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(tap.kind, TapKind::Sink);
+
+        let tx1 =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(100_000), 1);
+        let outpoint1 = OutPoint {
+            txid: tx1.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx1);
+        wallet.mark_synced();
+        router.process_taps();
+
+        assert_eq!(router.live_orders().len(), 1);
+        let first = router.get_order(0).unwrap();
+        assert!(first.is_sink());
+        assert!(first.is_funded_sink());
+        assert!(!first.is_static_sink());
+        assert_eq!(first.referrer(), Some("foo"));
+        assert_eq!(first.end_height(), Some(2016));
+        assert_eq!(first.hash_price(), Some(HashPrice::from_sats(1_000)));
+        assert_eq!(first.sink().unwrap().outpoint, outpoint1);
+        assert_eq!(first.parent_order_id(), None);
+        assert_eq!(router.status().used_capacity_hash_days.as_f64(), 0.0);
+
+        router.set_hash_value(HashValue::from_sats(2_000));
+        let tx2 =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(100_000), 2);
+        let outpoint2 = OutPoint {
+            txid: tx2.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx2);
+        wallet.mark_synced();
+        router.process_taps();
+
+        assert_eq!(router.live_orders().len(), 2);
+        let second = router.get_order(1).unwrap();
+        assert_eq!(second.hash_price(), Some(HashPrice::from_sats(2_000)));
+        assert_eq!(second.sink().unwrap().outpoint, outpoint2);
+        assert_eq!(second.parent_order_id(), None);
+        assert_eq!(second.referrer(), Some("foo"));
+        assert_eq!(tap.order_ids(), vec![0, 1]);
+
+        let tx_unworked =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(25_000), 4);
+        wallet.test_confirm_tx(tx_unworked);
+        wallet.mark_synced();
+        router.process_taps();
+        let unworked = router.get_order(2).unwrap();
+
+        set_delivered_work(&router.metatron, &first, 50.0 * PETA);
+        set_delivered_work(&router.metatron, &second, 50.0 * PETA);
+
+        let destination = wallet.test_reveal_address().address;
+        assert!(matches!(
+            router.build_refund(
+                first.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::OrderNotTerminal { id: 0 }),
+        ));
+        assert!(matches!(
+            router.build_refund(
+                unworked.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::OrderNotTerminal { id: 2 }),
+        ));
+
+        router.set_height(2015);
+        router.rollover_sinks();
+        assert_eq!(router.live_orders().len(), 3);
+
+        let session_cancel = CancellationToken::new();
+        let session = router.metatron.new_session(
+            test_authorization("deadbeef", "foo"),
+            first.id,
+            addr(4444),
+        );
+        first.add_session(session, session_cancel.clone());
+
+        router.set_hash_value(HashValue::from_sats(0));
+        router.set_height(2016);
+        router.rollover_sinks();
+        assert!(!first.status().is_terminal());
+        assert!(!session_cancel.is_cancelled());
+        assert_eq!(second.status(), OrderStatus::Fulfilled);
+        assert!(!second.is_flagged());
+        assert_eq!(router.live_orders().len(), 3);
+
+        router.set_hash_value(HashValue::from_sats(4_000));
+        router.rollover_sinks();
+
+        assert_eq!(first.status(), OrderStatus::Fulfilled);
+        assert!(!first.is_flagged());
+        assert_eq!(first.referrer(), Some("foo"));
+        assert!(session_cancel.is_cancelled());
+        assert_eq!(unworked.status(), OrderStatus::Fulfilled);
+        assert!(!unworked.is_flagged());
+        let rolled = router.get_order(3).unwrap();
+        assert!(rolled.is_funded_sink());
+        assert_eq!(rolled.referrer(), Some("foo"));
+        assert_eq!(rolled.parent_order_id(), Some(0));
+        assert_eq!(rolled.end_height(), Some(4032));
+        assert_eq!(rolled.payment_amount(), Some(Amount::from_sat(50_000)));
+        assert_eq!(rolled.sink().unwrap().outpoint, outpoint1);
+        assert_eq!(rolled.hash_price(), Some(HashPrice::from_sats(4_000)));
+        assert_eq!(
+            rolled.target(),
+            HashPrice::from_sats(4_000).hash_days(Amount::from_sat(50_000)),
+        );
+        assert_eq!(tap.order_ids(), vec![0, 1, 2, 3, 4]);
+
+        assert!(matches!(
+            router.build_refund(
+                unworked.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::OrderFulfilled { id: 2 }),
+        ));
+
+        router.persist().unwrap();
+        router.retire_orders();
+        assert!(router.get_order(unworked.id).is_none());
+        assert!(matches!(
+            router.build_refund(
+                unworked.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::OrderFulfilled { id: 2 }),
+        ));
+
+        assert!(matches!(
+            router.build_refund(
+                rolled.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::OrderNotTerminal { id: 3 }),
+        ));
+
+        assert!(router.cancel_tap(tap.id).unwrap().is_some());
+
+        router.set_height(4032);
+        router.rollover_sinks();
+        assert_eq!(rolled.status(), OrderStatus::Cancelled);
+        assert!(rolled.is_flagged());
+        assert!(router.get_order(5).is_none());
+
+        assert!(matches!(
+            router.build_refund(
+                rolled.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::ManualRefundRequired {
+                id: 3,
+                remaining_amount,
+            }) if remaining_amount == Amount::from_sat(50_000),
+        ));
+
+        let tx3 =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(10_000), 3);
+        let outpoint3 = OutPoint {
+            txid: tx3.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx3);
+        wallet.mark_synced();
+        router.process_taps();
+
+        let late = router.get_order(5).unwrap();
+        assert_eq!(late.status(), OrderStatus::Cancelled);
+        assert!(late.is_flagged());
+        assert_eq!(late.referrer(), Some("foo"));
+
+        let refund = router
+            .build_refund(
+                late.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            )
+            .unwrap();
+        assert_eq!(refund.outpoints, vec![outpoint3]);
+
+        assert!(late.set_cleared());
+        assert!(rolled.set_cleared());
+        router.persist().unwrap();
+        router.retire_orders();
+        assert!(router.get_order(late.id).is_none());
+        assert!(router.get_order(rolled.id).is_none());
+
+        let cold_refund = router
+            .build_refund(
+                late.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            )
+            .unwrap();
+        assert_eq!(cold_refund.outpoints, vec![outpoint3]);
+
+        assert!(matches!(
+            router.build_refund(
+                rolled.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::ManualRefundRequired {
+                id: 3,
+                remaining_amount,
+            }) if remaining_amount == Amount::from_sat(50_000),
+        ));
+
+        let mut cold_partial = router.cold_order(first.id).unwrap();
+        cold_partial.status = OrderStatus::Cancelled;
+        cold_partial.review = Review::Cleared;
+        router.book.add_cold(99, cold_partial);
+        assert!(matches!(
+            router.build_refund(
+                99,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination),
+            ),
+            Err(RouterError::ManualRefundRequired {
+                id: 99,
+                remaining_amount,
+            }) if remaining_amount == Amount::from_sat(50_000),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_rollover_skips_flagged_order_and_blocks_double_refund_on_rolled_parent() {
+        let router = test_router();
+        let wallet = router.wallet.clone().unwrap();
+        wallet.mark_synced();
+        router.set_hash_value(HashValue::from_sats(1_000));
+        router.set_premium_percent(0.0);
+        router.set_height(100);
+
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Sink, None)
+            .unwrap();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(50_000), 1);
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+        router.process_taps();
+
+        let order = router.get_order(0).unwrap();
+        order.force_status(OrderStatus::Active);
+        assert!(order.set_flagged());
+
+        router.set_height(2016);
+        router.rollover_sinks();
+        assert_eq!(order.status(), OrderStatus::Active);
+        assert!(router.get_order(1).is_none());
+
+        assert!(order.set_cleared());
+        router.rollover_sinks();
+        assert_eq!(order.status(), OrderStatus::Fulfilled);
+        assert!(order.is_cleared());
+        assert!(router.get_order(1).is_some());
+
+        let destination = wallet.test_reveal_address().address;
+        assert!(matches!(
+            router.build_refund(
+                order.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination.clone()),
+            ),
+            Err(RouterError::OrderFulfilled { id: 0 }),
+        ));
+
+        router.persist().unwrap();
+        router.retire_orders();
+        assert!(router.get_order(order.id).is_none());
+        assert!(matches!(
+            router.build_refund(
+                order.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination),
+            ),
+            Err(RouterError::OrderFulfilled { id: 0 }),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_rollover_cancelled_tap_on_unworked_deposit_allows_auto_refund() {
+        let router = test_router();
+        let wallet = router.wallet.clone().unwrap();
+        wallet.mark_synced();
+        router.set_hash_value(HashValue::from_sats(1_000));
+        router.set_premium_percent(0.0);
+        router.set_height(100);
+
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Sink, None)
+            .unwrap();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(50_000), 1);
+        let outpoint = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+        router.process_taps();
+
+        assert!(router.cancel_tap(tap.id).unwrap().is_some());
+
+        router.set_height(2016);
+        router.rollover_sinks();
+
+        let order = router.get_order(0).unwrap();
+        assert_eq!(order.status(), OrderStatus::Cancelled);
+        assert!(order.is_flagged());
+        assert!(router.get_order(1).is_none());
+
+        let destination = wallet.test_reveal_address().address;
+        let refund = router
+            .build_refund(
+                order.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination),
+            )
+            .unwrap();
+        assert_eq!(refund.outpoints, vec![outpoint]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_rollover_missing_tap_cancels_unspent_and_fulfills_completed() {
+        let router = test_router();
+        let wallet = router.wallet.clone().unwrap();
+        wallet.mark_synced();
+        router.set_height(2016);
+
+        let funded = wallet.test_reveal_address();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&funded.address, Amount::from_sat(50_000), 1);
+        let outpoint = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+
+        let unspent = Order::new(
+            0,
+            test_upstream_target(),
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: 99,
+                address: funded.address.clone(),
+                derivation_index: funded.index,
+                amount: Amount::from_sat(50_000),
+                target: hash_days(50.0 * PETA),
+                created_at_height: 100,
+                end_height: 2016,
+                outpoint,
+                parent_order_id: None,
+            }),
+            None,
+            router.cancel.child_token(),
+            router.metatron.clone(),
+        );
+        unspent.force_status(OrderStatus::Active);
+
+        let completed = Order::new(
+            1,
+            test_upstream_target(),
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: 99,
+                address: funded.address,
+                derivation_index: funded.index,
+                amount: Amount::from_sat(50_000),
+                target: hash_days(50.0 * PETA),
+                created_at_height: 100,
+                end_height: 2016,
+                outpoint,
+                parent_order_id: None,
+            }),
+            None,
+            router.cancel.child_token(),
+            router.metatron.clone(),
+        );
+        completed.force_status(OrderStatus::Active);
+        set_delivered_work(&router.metatron, &completed, 50.0 * PETA);
+
+        add_orders(router.as_ref(), [unspent.clone(), completed.clone()]);
+
+        router.rollover_sinks();
+
+        assert_eq!(unspent.status(), OrderStatus::Cancelled);
+        assert!(unspent.is_flagged());
+        assert_eq!(completed.status(), OrderStatus::Fulfilled);
+        assert!(!completed.is_flagged());
+
+        let destination = wallet.test_reveal_address().address;
+        let refund = router
+            .build_refund(
+                unspent.id,
+                Some(FeeRate::from_sat_per_vb(1).unwrap()),
+                Some(destination),
+            )
+            .unwrap();
+        assert_eq!(refund.outpoints, vec![outpoint]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_multi_epoch_rollover_chain_preserves_outpoint_and_parent_links() {
+        let router = test_router();
+        let wallet = router.wallet.clone().unwrap();
+        wallet.mark_synced();
+        router.set_hash_value(HashValue::from_sats(1_000));
+        router.set_premium_percent(0.0);
+        router.set_height(100);
+
+        let tap = router
+            .add_tap(test_upstream_target(), TapKind::Sink, None)
+            .unwrap();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(100_000), 1);
+        let outpoint = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+        router.process_taps();
+
+        let order0 = router.get_order(0).unwrap();
+        set_delivered_work(&router.metatron, &order0, 50.0 * PETA);
+
+        router.set_hash_value(HashValue::from_sats(2_000));
+        router.set_height(2016);
+        router.rollover_sinks();
+
+        let order1 = router.get_order(1).unwrap();
+        assert_eq!(order0.status(), OrderStatus::Fulfilled);
+        assert_eq!(
+            order0.remaining_amount(order0.lifecycle(), order0.delivered_work()),
+            Some(Amount::ZERO),
+        );
+        assert_eq!(order1.parent_order_id(), Some(0));
+        assert_eq!(order1.sink().unwrap().outpoint, outpoint);
+        assert_eq!(order1.payment_amount(), Some(Amount::from_sat(50_000)));
+        assert_eq!(order1.end_height(), Some(4032));
+
+        set_delivered_work(&router.metatron, &order1, 12.5 * PETA);
+
+        router.set_hash_value(HashValue::from_sats(5_000));
+        router.set_height(4032);
+        router.rollover_sinks();
+
+        let order2 = router.get_order(2).unwrap();
+        assert_eq!(order1.status(), OrderStatus::Fulfilled);
+        assert_eq!(
+            order1.remaining_amount(order1.lifecycle(), order1.delivered_work()),
+            Some(Amount::ZERO),
+        );
+        assert_eq!(order2.parent_order_id(), Some(1));
+        assert_eq!(order2.sink().unwrap().outpoint, outpoint);
+        assert_eq!(order2.payment_amount(), Some(Amount::from_sat(25_000)));
+        assert_eq!(order2.end_height(), Some(6048));
+        assert_eq!(tap.order_ids(), vec![0, 1, 2]);
+        assert_eq!(tap.order_count(), 3);
+    }
+
+    #[test]
+    fn cancel_order_returns_conflict_while_rolling_over() {
+        let router = test_router();
+        let order = test_order(
+            0,
+            Some(hash_days(100.0)),
+            OrderStatus::Active,
+            &router.metatron,
+        );
+        add_orders(router.as_ref(), [order.clone()]);
+
+        let guard = order.begin_rollover().unwrap();
+        assert!(matches!(
+            router.cancel_order(order.id),
+            Err(RouterError::OrderRollingOver { id: 0 }),
+        ));
+        drop(guard);
+
+        assert!(router.cancel_order(order.id).unwrap().is_some());
+        assert_eq!(order.status(), OrderStatus::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_funded_sink_waits_for_wallet_sync_and_activates_rolled_over_order() {
+        let router = test_router();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let upstream_target: UpstreamTarget =
+            format!("tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@{endpoint}")
+                .parse()
+                .unwrap();
+
+        let rolled = Order::new(
+            0,
+            upstream_target,
+            OrderTerms::FundedSink(SinkTerms {
+                tap_id: 0,
+                address: test_address(),
+                derivation_index: 0,
+                amount: Amount::from_sat(10_000),
+                target: hash_days(100.0),
+                created_at_height: 2016,
+                end_height: 4032,
+                outpoint: OutPoint {
+                    txid: Txid::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                parent_order_id: Some(0),
+            }),
+            None,
+            router.cancel.child_token(),
+            router.metatron.clone(),
+        );
+        add_orders(router.as_ref(), [rolled.clone()]);
+
+        let order_clone = rolled.clone();
+        let router_clone = router.router.clone();
+        let handle = tokio::spawn(async move {
+            router_clone.execute_order(&order_clone).await.unwrap();
+        });
+
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        router.wallet.as_ref().unwrap().mark_synced();
+
+        let (_stream, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        router.cancel.cancel();
+        timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_preserves_funded_sink_and_rolls_over_if_past_adjustment() {
+        let directory = tempfile::tempdir().unwrap();
+        let store_path = directory.path().join("test.redb");
+        let store = Arc::new(Store::open(&store_path, Chain::Regtest).unwrap());
+        let wallet = Arc::new(
+            Wallet::open(
+                wallet_settings_with_descriptors(directory.path()),
+                store.clone(),
+            )
+            .unwrap(),
+        );
+        let metatron = Arc::new(Metatron::test_with_store(store.clone()));
+        let router = Arc::new(Router::new(
+            test_settings(directory.path()),
+            metatron,
+            Some(wallet.clone()),
+            TaskTracker::new(),
+            CancellationToken::new(),
+            PriceFeed::new(HashValue::from_sats(1_000), 1.0, 100),
+        ));
+        router.set_premium_percent(0.0);
+
+        wallet.mark_synced();
+        let tap = router
+            .add_tap(
+                test_upstream_target(),
+                TapKind::Sink,
+                Referrer::parse("foo").unwrap(),
+            )
+            .unwrap();
+        let tx =
+            wallet.test_receive_unconfirmed_with_salt(&tap.address, Amount::from_sat(50_000), 1);
+        wallet.test_confirm_tx(tx);
+        wallet.mark_synced();
+        router.process_taps();
+        router.persist().unwrap();
+
+        router.cancel.cancel();
+        router.tasks.close();
+        timeout(Duration::from_secs(1), router.tasks.wait())
+            .await
+            .unwrap();
+        drop(router);
+        drop(wallet);
+        drop(store);
+
+        let store = Arc::new(Store::open(&store_path, Chain::Regtest).unwrap());
+        let wallet =
+            Arc::new(Wallet::open(wallet_settings_without_descriptors(), store.clone()).unwrap());
+        let metatron = Arc::new(Metatron::test_with_store(store.clone()));
+        let restarted = Arc::new(Router::new(
+            test_router_settings(),
+            metatron,
+            Some(wallet.clone()),
+            TaskTracker::new(),
+            CancellationToken::new(),
+            PriceFeed::new(HashValue::from_sats(1_000), 1.0, 200),
+        ));
+
+        restarted.restore(&[]).unwrap();
+        let kept = restarted.get_order(0).unwrap();
+        assert!(!kept.status().is_terminal());
+        assert_eq!(kept.end_height(), Some(2016));
+        assert_eq!(kept.referrer(), Some("foo"));
+        assert_eq!(restarted.get_tap(0).unwrap().referrer(), Some("foo"));
+        drop(kept);
+
+        restarted.cancel.cancel();
+        restarted.tasks.close();
+        timeout(Duration::from_secs(1), restarted.tasks.wait())
+            .await
+            .unwrap();
+        drop(restarted);
+        drop(wallet);
+        drop(store);
+
+        let store = Arc::new(Store::open(&store_path, Chain::Regtest).unwrap());
+        let wallet =
+            Arc::new(Wallet::open(wallet_settings_without_descriptors(), store.clone()).unwrap());
+        let metatron = Arc::new(Metatron::test_with_store(store.clone()));
+        let after_adjustment = Arc::new(Router::new(
+            test_router_settings(),
+            metatron,
+            Some(wallet),
+            TaskTracker::new(),
+            CancellationToken::new(),
+            PriceFeed::new(HashValue::from_sats(2_000), 1.0, 2016),
+        ));
+        after_adjustment.set_premium_percent(0.0);
+
+        after_adjustment.restore(&[]).unwrap();
+        assert_eq!(
+            after_adjustment.get_order(0).unwrap().status(),
+            OrderStatus::Fulfilled
+        );
+        assert_eq!(
+            after_adjustment.get_order(0).unwrap().referrer(),
+            Some("foo")
+        );
+        let rolled = after_adjustment.get_order(1).unwrap();
+        assert_eq!(rolled.parent_order_id(), Some(0));
+        assert_eq!(rolled.end_height(), Some(4032));
+        assert_eq!(rolled.payment_amount(), Some(Amount::from_sat(50_000)));
+        assert_eq!(rolled.hash_price(), Some(HashPrice::from_sats(2_000)));
+        assert_eq!(rolled.referrer(), Some("foo"));
+
+        after_adjustment.cancel.cancel();
+        after_adjustment.tasks.close();
+        timeout(Duration::from_secs(1), after_adjustment.tasks.wait())
+            .await
+            .unwrap();
     }
 }

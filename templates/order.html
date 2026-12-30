@@ -24,7 +24,9 @@
   <div class="column column-full">
     <h2>Order</h2>
     <div class=row><span>ID</span><span data-value=id></span></div>
+    <div class=row><span>Kind</span><span id=kind></span></div>
     <div class="row hidden" id=tap-row><span>Tap</span><a id=tap-link></a></div>
+    <div class="row hidden" id=parent-order-row><span>Parent Order</span><a id=parent-order-link></a></div>
     <div class=row><span>Status</span><span id=status></span></div>
     <div class=row><span>Review</span><span id=review></span></div>
     <div class=row><span>Endpoint</span><span data-value=upstream_target.endpoint></span></div>
@@ -37,10 +39,12 @@
     <div class=row><span>Delivered Hashdays</span><span data-value=upstream.delivered_hash_days data-format=hash_days class=copyable></span></div>
     <div class=row><span>Hash Price</span><span data-value=hash_price data-format=sats_phd></span></div>
     <div class=row><span>Payment Amount</span><span data-value=payment_amount data-format=amount></span></div>
+    <div class="row hidden" id=remaining-amount-row><span>Remaining Amount</span><span data-value=remaining_amount data-format=amount></span></div>
     <div class=row><span>Payment Address</span><span data-value=payment_address data-format=address class=copyable></span></div>
     <div class=row><span>Transactions</span><span id=txids></span></div>
     <div class=row><span>Created At</span><span data-value=created_at data-format=timestamp></span></div>
     <div class=row><span>Created At Height</span><span data-value=created_at_height></span></div>
+    <div class="row hidden" id=end-height-row><span>End Height</span><span data-value=end_height></span></div>
   </div>
   <button id=cancel-order class="btn btn-block hidden">Cancel Order</button>
   <button id=clear-order class="btn btn-block hidden">Mark Cleared</button>
@@ -152,6 +156,8 @@ function showNotFound() {
 }
 
 function populateOrder(data) {
+  set('kind', formatStatus(data.kind));
+
   const tapRow = document.getElementById('tap-row');
   const tapLink = document.getElementById('tap-link');
   if (tapRow && tapLink) {
@@ -163,6 +169,21 @@ function populateOrder(data) {
       tapRow.classList.add('hidden');
     }
   }
+
+  const parentRow = document.getElementById('parent-order-row');
+  const parentLink = document.getElementById('parent-order-link');
+  if (parentRow && parentLink) {
+    if (data.parent_order_id != null) {
+      parentLink.href = `/order/${data.parent_order_id}`;
+      parentLink.textContent = `#${data.parent_order_id}`;
+      parentRow.classList.remove('hidden');
+    } else {
+      parentRow.classList.add('hidden');
+    }
+  }
+
+  document.getElementById('remaining-amount-row')?.classList.toggle('hidden', data.remaining_amount == null);
+  document.getElementById('end-height-row')?.classList.toggle('hidden', data.end_height == null);
   set('status', formatStatus(data.status));
   setClass('status', statusClass(data.status));
   set('review', data.review, formatStatus);

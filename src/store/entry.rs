@@ -8,9 +8,97 @@ pub(crate) struct OrderEntry {
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) bucket: Option<BucketEntry>,
     #[serde(default)]
+    pub(crate) sink: Option<SinkEntry>,
+    #[serde(default)]
     pub(crate) referrer: Option<String>,
     pub(crate) created_at_secs: f64,
     pub(crate) stats: StatsEntry,
+}
+
+impl OrderEntry {
+    pub(crate) fn kind(&self) -> OrderKind {
+        if self.bucket.is_some() {
+            OrderKind::Bucket
+        } else if self.sink.is_some() {
+            OrderKind::FundedSink
+        } else {
+            OrderKind::StaticSink
+        }
+    }
+
+    pub(crate) fn tap_id(&self) -> Option<u32> {
+        self.bucket
+            .as_ref()
+            .and_then(|bucket| bucket.tap_id)
+            .or_else(|| self.sink.as_ref().map(|sink| sink.tap_id))
+    }
+
+    pub(crate) fn payment_address(&self) -> Option<&Address<NetworkUnchecked>> {
+        self.bucket
+            .as_ref()
+            .map(|bucket| &bucket.address)
+            .or_else(|| self.sink.as_ref().map(|sink| &sink.address))
+    }
+
+    pub(crate) fn payment_amount(&self) -> Option<Amount> {
+        self.bucket
+            .as_ref()
+            .map(|bucket| Amount::from_sat(bucket.amount_sat))
+            .or_else(|| {
+                self.sink
+                    .as_ref()
+                    .map(|sink| Amount::from_sat(sink.amount_sat))
+            })
+    }
+
+    pub(crate) fn requested_hash_days(&self) -> Option<HashDays> {
+        self.bucket
+            .as_ref()
+            .map(|bucket| bucket.target)
+            .or_else(|| self.sink.as_ref().map(|sink| sink.target))
+    }
+
+    pub(crate) fn target_hashrate(&self) -> Option<HashRate> {
+        self.bucket
+            .as_ref()
+            .map(|bucket| Bucket::from(bucket).target_hashrate())
+    }
+
+    pub(crate) fn hash_price(&self) -> Option<HashPrice> {
+        self.bucket
+            .as_ref()
+            .map(|bucket| HashPrice::from_total(Amount::from_sat(bucket.amount_sat), bucket.target))
+            .or_else(|| {
+                self.sink.as_ref().map(|sink| {
+                    HashPrice::from_total(Amount::from_sat(sink.amount_sat), sink.target)
+                })
+            })
+    }
+
+    pub(crate) fn created_at_height(&self) -> Option<u32> {
+        self.bucket
+            .as_ref()
+            .map(|bucket| bucket.created_at_height)
+            .or_else(|| self.sink.as_ref().map(|sink| sink.created_at_height))
+    }
+
+    pub(crate) fn end_height(&self) -> Option<u32> {
+        self.sink.as_ref().map(|sink| sink.end_height)
+    }
+
+    pub(crate) fn parent_order_id(&self) -> Option<u32> {
+        self.sink.as_ref().and_then(|sink| sink.parent_order_id)
+    }
+
+    pub(crate) fn remaining_amount(&self, delivered: HashWork) -> Option<Amount> {
+        self.sink.as_ref().map(|sink| {
+            if self.status == OrderStatus::Fulfilled {
+                Amount::ZERO
+            } else {
+                sink.remaining_amount(delivered)
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,8 +116,30 @@ pub(crate) struct BucketEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SinkEntry {
+    pub(crate) tap_id: u32,
+    pub(crate) address: Address<NetworkUnchecked>,
+    pub(crate) derivation_index: u32,
+    pub(crate) amount_sat: u64,
+    pub(crate) target: HashDays,
+    pub(crate) created_at_height: u32,
+    pub(crate) end_height: u32,
+    pub(crate) outpoint: OutPoint,
+    #[serde(default)]
+    pub(crate) parent_order_id: Option<u32>,
+}
+
+impl SinkEntry {
+    pub(crate) fn remaining_amount(&self, delivered: HashWork) -> Amount {
+        router::order::remaining_amount(Amount::from_sat(self.amount_sat), self.target, delivered)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TapEntry {
     pub(crate) status: TapStatus,
+    #[serde(default)]
+    pub(crate) kind: TapKind,
     pub(crate) upstream_target: UpstreamTarget,
     pub(crate) address: Address<NetworkUnchecked>,
     pub(crate) derivation_index: u32,
@@ -39,6 +149,8 @@ pub(crate) struct TapEntry {
     pub(crate) created_at_height: u32,
     #[serde(default)]
     pub(crate) processed_outpoints: BTreeMap<OutPoint, u32>,
+    #[serde(default)]
+    pub(crate) rollover_orders: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +229,7 @@ mod tests {
                 outpoint: None,
                 tap_id: None,
             }),
+            sink: None,
             referrer: Some("foo".into()),
             created_at_secs: instant_to_epoch_secs(now, now),
             stats: test_stats(now).to_entry(now),
@@ -161,7 +274,55 @@ mod tests {
 
         assert_eq!(decoded.status, OrderStatus::Expired);
         assert_eq!(decoded.review, Review::Clean);
+        assert!(decoded.sink.is_none());
         assert_eq!(decoded.referrer, None);
+    }
+
+    #[test]
+    fn sink_order_entry_cbor_round_trips() {
+        let now = Instant::now();
+        let outpoint = OutPoint {
+            txid: Txid::from_byte_array([2; 32]),
+            vout: 1,
+        };
+
+        for parent_order_id in [None, Some(1)] {
+            let entry = OrderEntry {
+                status: OrderStatus::Active,
+                review: Review::Clean,
+                upstream_target: "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
+                    .parse()
+                    .unwrap(),
+                bucket: None,
+                sink: Some(SinkEntry {
+                    tap_id: 3,
+                    address: test_address(),
+                    derivation_index: 7,
+                    amount_sat: 100_000,
+                    target: HashDays::new(100.0 * PETA).unwrap(),
+                    created_at_height: 100,
+                    end_height: 2016,
+                    outpoint,
+                    parent_order_id,
+                }),
+                referrer: Some("foo".into()),
+                created_at_secs: instant_to_epoch_secs(now, now),
+                stats: test_stats(now).to_entry(now),
+            };
+
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&entry, &mut bytes).unwrap();
+            let decoded: OrderEntry = ciborium::from_reader(bytes.as_slice()).unwrap();
+
+            let sink = decoded.sink.unwrap();
+            assert_eq!(sink.tap_id, 3);
+            assert_eq!(sink.amount_sat, 100_000);
+            assert_eq!(sink.target, HashDays::new(100.0 * PETA).unwrap());
+            assert_eq!(sink.end_height, 2016);
+            assert_eq!(sink.outpoint, outpoint);
+            assert_eq!(sink.parent_order_id, parent_order_id);
+            assert_eq!(decoded.referrer.as_deref(), Some("foo"));
+        }
     }
 
     #[test]
@@ -202,6 +363,7 @@ mod tests {
         };
         let entry = TapEntry {
             status: TapStatus::Active,
+            kind: TapKind::Sink,
             upstream_target: "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.foo@bar:3333"
                 .parse()
                 .unwrap(),
@@ -211,6 +373,7 @@ mod tests {
             created_at_secs: instant_to_epoch_secs(now, now),
             created_at_height: 55,
             processed_outpoints: BTreeMap::from([(outpoint, 12)]),
+            rollover_orders: vec![15],
         };
 
         let mut bytes = Vec::new();
@@ -218,14 +381,16 @@ mod tests {
         let decoded: TapEntry = ciborium::from_reader(bytes.as_slice()).unwrap();
 
         assert_eq!(decoded.status, TapStatus::Active);
+        assert_eq!(decoded.kind, TapKind::Sink);
         assert_eq!(decoded.derivation_index, 4);
         assert_eq!(decoded.referrer.as_deref(), Some("bar"));
         assert_eq!(decoded.created_at_height, 55);
         assert_eq!(decoded.processed_outpoints.get(&outpoint), Some(&12));
+        assert_eq!(decoded.rollover_orders, vec![15]);
     }
 
     #[test]
-    fn tap_entry_decodes_legacy_record_without_referrer() {
+    fn tap_entry_decodes_legacy_record_without_kind_or_referrer() {
         #[derive(Serialize)]
         struct Legacy {
             status: TapStatus,
@@ -256,7 +421,9 @@ mod tests {
 
         assert_eq!(decoded.status, TapStatus::Active);
         assert_eq!(decoded.derivation_index, 4);
+        assert_eq!(decoded.kind, TapKind::Bucket);
         assert_eq!(decoded.referrer, None);
+        assert!(decoded.rollover_orders.is_empty());
     }
 
     #[test]

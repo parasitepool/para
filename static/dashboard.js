@@ -457,9 +457,10 @@ function renderOrderRow(order, {
   markUnlimited = false,
 } = {}) {
   const safeId = escapeHtml(order.id);
-  const tapTag = showTap && order.tap_id != null
-    ? ` <span class=tap-tag>tap #${escapeHtml(order.tap_id)}</span>`
-    : '';
+  const tags = [];
+  if (order.kind === 'funded_sink') tags.push('sink');
+  if (showTap && order.tap_id != null) tags.push(`tap #${escapeHtml(order.tap_id)}`);
+  const tapTag = tags.length > 0 ? ` <span class=tap-tag>${tags.join(' · ')}</span>` : '';
   const target = order.requested_hash_days == null ? 'Unlimited' : formatHashDays(order.requested_hash_days);
   const reviewMarker = !showReview ? ''
     : order.review === 'flagged' ? ' <span class=flagged>⚑</span>'

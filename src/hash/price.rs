@@ -99,6 +99,14 @@ pub(crate) fn blocks_until_adjustment(tip: u64) -> u32 {
     DIFFCHANGE_INTERVAL - (tip % u64::from(DIFFCHANGE_INTERVAL)) as u32
 }
 
+pub(crate) fn next_adjustment_height(height: u64) -> u32 {
+    let interval = u64::from(DIFFCHANGE_INTERVAL);
+    (height / interval)
+        .saturating_add(1)
+        .saturating_mul(interval)
+        .min(u64::from(u32::MAX)) as u32
+}
+
 fn multiplier(height: u64, start_time: u32, now: u64) -> f64 {
     let tip = height.saturating_sub(1);
     let blocks_into_epoch = tip % u64::from(DIFFCHANGE_INTERVAL);
@@ -189,6 +197,22 @@ mod tests {
         case(2015, 1);
         case(2016, 2016);
         case(4031, 1);
+    }
+
+    #[test]
+    fn next_adjustment_height() {
+        #[track_caller]
+        fn case(height: u64, expected: u32) {
+            assert_eq!(super::next_adjustment_height(height), expected);
+        }
+
+        case(0, 2016);
+        case(1, 2016);
+        case(2015, 2016);
+        case(2016, 4032);
+        case(4031, 4032);
+        case(4032, 6048);
+        case(u64::MAX, u32::MAX);
     }
 
     #[test]

@@ -80,8 +80,7 @@ pub(crate) fn test_router() -> TestRouter {
         Some(wallet.wallet.clone()),
         TaskTracker::new(),
         CancellationToken::new(),
-        HashValue::from_sats(1),
-        1.0,
+        PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
     ));
 
     TestRouter {
@@ -194,8 +193,7 @@ pub(crate) fn router_with_wallet(wallet: Option<Arc<Wallet>>) -> (Arc<Router>, t
         wallet,
         TaskTracker::new(),
         CancellationToken::new(),
-        HashValue::from_sats(1),
-        1.0,
+        PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
     ));
     (router, directory)
 }
@@ -300,17 +298,20 @@ pub(crate) fn test_bucket_order(
     status: OrderStatus,
     metatron: &Arc<Metatron>,
 ) -> Arc<Order> {
-    let terms = bucket.map(|bucket| Terms {
-        payment: Payment {
-            address: test_address(),
-            derivation_index: 0,
-            amount: Amount::from_sat(1000),
-            created_at_height: 0,
-            outpoint: None,
-            tap_id: None,
-        },
-        bucket,
-    });
+    let terms = match bucket {
+        Some(bucket) => OrderTerms::Bucket(Terms {
+            payment: Payment {
+                address: test_address(),
+                derivation_index: 0,
+                amount: Amount::from_sat(1000),
+                created_at_height: 0,
+                outpoint: None,
+                tap_id: None,
+            },
+            bucket,
+        }),
+        None => OrderTerms::StaticSink,
+    };
     let order = Order::new(
         id,
         "tb1qkrrl75qekv9ree0g2qt49j8vdynsvlc4kuctrc.worker@bar:3333"
@@ -344,7 +345,7 @@ pub(crate) fn test_order_with_payment(
     let order = Order::new(
         id,
         test_upstream_target(),
-        Some(Terms {
+        OrderTerms::Bucket(Terms {
             payment,
             bucket: Bucket {
                 target: hash_days(100.0),
@@ -416,7 +417,7 @@ pub(crate) fn funded_bucket_order(
         "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4.foo@bar:3333"
             .parse()
             .unwrap(),
-        Some(Terms {
+        OrderTerms::Bucket(Terms {
             payment: Payment {
                 address: funded.address.clone(),
                 derivation_index: funded.index,
@@ -454,8 +455,7 @@ pub(crate) fn regtest_wallet_router(directory: &tempfile::TempDir) -> (Arc<Route
         Some(wallet.clone()),
         TaskTracker::new(),
         CancellationToken::new(),
-        HashValue::from_sats(1),
-        1.0,
+        PriceFeed::new(HashValue::from_sats(1), 1.0, 1),
     ));
     (router, wallet)
 }

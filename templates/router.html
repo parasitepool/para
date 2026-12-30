@@ -116,7 +116,7 @@
     <h2>Orders</h2>
     <div class=table-summary id=orders-summary></div>
     <div id=orders-root class=filter-table>
-      <div class="table-toolbar two-filters">
+      <div class="table-toolbar three-filters">
         <label for=orders-search class=toolbar-search>Search
           <input id=orders-search type=search data-filter=search placeholder="Address, username, endpoint">
         </label>
@@ -143,6 +143,13 @@
             <option value=clean>Clean</option>
             <option value=flagged>Flagged</option>
             <option value=cleared>Cleared</option>
+          </select>
+        </label>
+        <label for=orders-kind>Kind
+          <select id=orders-kind data-filter=kind>
+            <option value="">Any</option>
+            <option value=bucket>Bucket</option>
+            <option value=sink>Sink</option>
           </select>
         </label>
         <button class=table-reset type=button>Reset</button>
@@ -179,6 +186,13 @@
         <button type=button data-mode=tap>Tap</button>
       </div>
       <div id=order-form-fields>
+        <div id=tap-only-fields class=hidden>
+          <label for=order-tap-kind>Kind</label>
+          <select id=order-tap-kind>
+            <option value=bucket>Bucket</option>
+            <option value=sink>Sink</option>
+          </select>
+        </div>
         <label for=order-endpoint>Endpoint</label>
         <input id=order-endpoint placeholder="host:port">
         <label for=order-username>Username</label>
@@ -404,6 +418,8 @@ startPolling(refresh);
   const modeTabs = document.getElementById('order-mode-tabs');
   const modeButtons = [...modeTabs.querySelectorAll('[data-mode]')];
   const orderOnlyFields = document.getElementById('order-only-fields');
+  const tapOnlyFields = document.getElementById('tap-only-fields');
+  const tapKind = document.getElementById('order-tap-kind');
   const endpoint = document.getElementById('order-endpoint');
   const username = document.getElementById('order-username');
   const password = document.getElementById('order-password');
@@ -439,6 +455,7 @@ startPolling(refresh);
       btn.classList.toggle('active', btn.dataset.mode === mode);
     }
     orderOnlyFields.classList.toggle('hidden', mode === 'tap');
+    tapOnlyFields.classList.toggle('hidden', mode !== 'tap');
     modalTitle.textContent = mode === 'tap' ? 'Add Tap' : 'Add Order';
     error.textContent = '';
   }
@@ -448,6 +465,7 @@ startPolling(refresh);
   }
 
   document.getElementById('add-order-btn').addEventListener('click', async () => {
+    tapKind.value = 'bucket';
     endpoint.value = '';
     username.value = '';
     password.value = '';
@@ -491,10 +509,16 @@ startPolling(refresh);
     if (orderMode === 'tap') {
       submitBtn.disabled = true;
       try {
-        const data = await sendJson('POST', '/api/router/tap', { upstream_target: target });
+        const data = await sendJson('POST', '/api/router/tap', {
+          upstream_target: target,
+          kind: tapKind.value,
+        });
+        const descHtml = data.kind === 'sink'
+          ? 'Send BTC to this address to spawn funded sink orders that reprice at each difficulty adjustment:'
+          : 'Send BTC to this address to spawn bucket orders at the current hash price:';
         showModalPayment(paymentEls, {
           title: 'Tap Created',
-          descHtml: 'Send BTC to this address to spawn orders at the current hash price:',
+          descHtml,
           address: data.payment_address,
           linkHref: `/tap/${data.tap_id}`,
           linkText: `View Tap #${data.tap_id}`,
