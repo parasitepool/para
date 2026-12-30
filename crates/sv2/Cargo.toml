@@ -1,6 +1,6 @@
 [package]
 name = "sv2"
-version = "0.0.1"
+version = "0.0.2"
 description = "Stratum V2 protocol types, Noise NX transport and codec"
 repository = "https://github.com/parasitepool/para/tree/master/crates/sv2"
 readme = "README.md"

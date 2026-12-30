@@ -2,6 +2,7 @@
 name = "harness"
 description = "Harness for interacting with bitcoind"
 version = "0.0.1"
+publish = false
 
 authors.workspace = true
 edition.workspace = true

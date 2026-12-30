@@ -1,6 +1,41 @@
 Changelog
 =========
 
+[0.7.0](https://github.com/parasitepool/para/releases/tag/0.7.0) - 2026-12-30
+-----------------------------------------------------------------------------
+
+### Added
+- Add tap sink orders (#684)
+- Add referral system (#682)
+- Add copr signet harness, block mining, and share seeding
+- Support multipath descriptors in wallet
+- Add multi-input and multi-transaction planning to disburse
+- Add sv2 client and integrate into probe, miner, and ping (#676)
+- Add sv2 crate (#672)
+- Add tap order UI and misc cleanups (#670)
+- Add tap orders (#668)
+- Add db backup command (#665)
+- Add pace mode (#663)
+- Add optional target hashrate to orders (#659)
+
+### Changed
+- Update ckpool (#687)
+- Update some dependencies (#686)
+- Update SV2 dependencies (#681)
+- Switch miner hashers on every new job and ignore rejected shares (#678)
+- Update ckpool and add sv2 support (#675)
+- Make saturated upstreams non-routable (#669)
+- Refine pace algo (#666)
+- Replace chrono and update deps (#662)
+
+### Fixed
+- Fix traffic API (#671)
+- Fix spillage in pace off (#664)
+
+### Misc
+- Fix backup test (#667)
+- Placate clippy (#660)
+
 [0.6.2](https://github.com/parasitepool/para/releases/tag/0.6.2) - 2026-11-10
 -----------------------------------------------------------------------------
 

@@ -1,9 +1,18 @@
 [package]
 name = "para"
 description = "Parasite toolkit"
-version = "0.6.2"
+version = "0.7.0"
 autotests = false
-exclude = ["/bitcoin", "/ckpool"]
+include = [
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/README.md",
+  "/bin/postgres-init",
+  "/build.rs",
+  "/src/**",
+  "/static/**",
+  "/templates/**",
+]
 
 authors.workspace = true
 edition.workspace = true
@@ -33,7 +42,7 @@ hex = "0.4.3"
 primitive-types = "0.14.0"
 rand = "0.9.1"
 serde = { version = "1.0.219", features = ["derive"] }
-serde_json = { version = "1.0.140", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_with = "3.14.0"
 snafu = "0.8.9"
 tokio = { version = "1.44.2", features = ["macros", "rt-multi-thread", "signal"] }
@@ -81,8 +90,8 @@ serde_json.workspace = true
 serde_with.workspace = true
 snafu.workspace = true
 sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio"] }
-stratum = { path = "crates/stratum", version = "0.0.8", features = ["client"] }
-sv2 = { path = "crates/sv2", version = "0.0.1", features = ["client"] }
+stratum = { path = "crates/stratum", version = "0.0.9", features = ["client"] }
+sv2 = { path = "crates/sv2", version = "0.0.2", features = ["client"] }
 sysinfo = "0.40.1"
 tempfile = "3.23.0"
 tokio-util = { workspace = true, features = ["rt"] }

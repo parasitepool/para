@@ -1,6 +1,6 @@
 [package]
 name = "stratum"
-version = "0.0.8"
+version = "0.0.9"
 description = "Stratum protocol types, helpers and client"
 repository = "https://github.com/parasitepool/para/tree/master/crates/stratum"
 readme = "README.md"

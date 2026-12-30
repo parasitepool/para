@@ -126,29 +126,50 @@ show-api-docs:
 prepare-release revision='master':
   #!/usr/bin/env bash
   set -euxo pipefail
-  git checkout {{ revision }}
-  git pull origin {{ revision }}
+  git checkout "{{ revision }}"
+  git pull origin "{{ revision }}"
+  last_tag=$(git describe --tags --abbrev=0)
   echo >> CHANGELOG.md
-  git log --pretty='format:- %s' >> CHANGELOG.md
+  git log --pretty='format:- %s' "$last_tag..HEAD" >> CHANGELOG.md
   $EDITOR CHANGELOG.md
-  $EDITOR Cargo.toml
-  version=`sed -En 's/version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -1`
-  cargo check
-  git checkout -b release-$version
+  manifests=(Cargo.toml)
+  for crate in crates/stratum crates/sv2; do
+    if ! git diff --quiet "$last_tag..HEAD" -- "$crate"; then
+      manifests+=("$crate/Cargo.toml")
+    fi
+  done
+  $EDITOR "${manifests[@]}"
+  cargo check --workspace
+  pkgid=$(cargo pkgid -p para)
+  version=${pkgid##*[@#]}
+  git checkout -b "release-$version"
   git add -u
   git commit -m "Release $version"
-  gh pr create --web
+  git push --set-upstream origin "release-$version"
+  fj pr create --web
 
 publish-release revision='master':
   #!/usr/bin/env bash
   set -euxo pipefail
-  rm -rf tmp/release
-  git clone git@github.com:parasitepool/para.git tmp/release
-  cd tmp/release
-  git checkout {{ revision }}
-  cargo publish
-  cd ../..
-  rm -rf tmp/release
+  origin=$(git remote get-url origin)
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  git clone "$origin" "$tmp"
+  cd "$tmp"
+  git checkout "{{ revision }}"
+  packages=()
+  for pkg in stratum sv2 para; do
+    pkgid=$(cargo pkgid -p "$pkg")
+    version=${pkgid##*[@#]}
+    if ! cargo info --registry crates-io "$pkg@$version" >/dev/null 2>&1; then
+      packages+=(-p "$pkg")
+    fi
+  done
+  if [ ${#packages[@]} -eq 0 ]; then
+    echo "All packages are already published"
+    exit 0
+  fi
+  cargo publish "${packages[@]}"
 
 pool-mainnet: 
   cargo run --features reload -- \
