@@ -14,7 +14,6 @@ use {
     },
     axum_server::Handle,
     base64::{Engine, engine::general_purpose},
-    bip322::verify_simple_encoded,
     bitcoin::{
         Address, Amount, Block, BlockHash, CompactTarget, FeeRate, Network, OutPoint, Psbt,
         ScriptBuf, Sequence, Target, Transaction, TxIn, TxOut, Txid, VarInt, Witness,
@@ -26,7 +25,6 @@ use {
         locktime::absolute::LockTime,
         script::write_scriptint,
         secp256k1::Secp256k1,
-        sign_message::MessageSignature,
     },
     bitcoind_async_client::{
         traits::Reader,

@@ -77,8 +77,8 @@ pub(crate) async fn account_lookup(
 
 /// Update account lightning address
 ///
-/// BIP322 is used for signing when supported by underlying address.
-/// p2pkh falls back to ECDSA(secp256k1) signature over the message value
+/// BIP322 simple is used for signing when supported by underlying address.
+/// p2pkh falls back to ECDSA(secp256k1) signature over the message value.
 #[utoipa::path(
     post,
     path = "/account/update",
@@ -171,32 +171,20 @@ pub(crate) async fn account_metadata_update(
         .map(IntoResponse::into_response)
 }
 
-pub fn verify_signature(address: &str, message: &str, signature: &String) -> bool {
-    match verify_simple_encoded(address, message, signature) {
-        Ok(verification) => matches!(verification, bip322::Verification::Valid { .. }),
-        Err(bip322::Error::WitnessMalformed { .. }) => {
-            let secp = Secp256k1::verification_only();
-            let address = Address::from_str(address)
-                .expect("handled by default error")
-                .assume_checked();
+pub fn verify_signature(address: &str, message: &str, signature: &str) -> bool {
+    let Ok(address) = Address::from_str(address) else {
+        return false;
+    };
 
-            let sig_bytes = match general_purpose::STANDARD.decode(signature) {
-                Ok(bytes) => bytes,
-                Err(_) => return false,
-            };
-
-            let msg_signature = MessageSignature::from_slice(&sig_bytes);
-
-            if let Ok(sig_to_validate) = msg_signature {
-                let msg_hash = bitcoin::sign_message::signed_msg_hash(message);
-                matches!(
-                    sig_to_validate.is_signed_by_address(&secp, &address, msg_hash),
-                    Ok(true)
-                )
-            } else {
-                false
-            }
-        }
-        Err(_) => false,
-    }
+    bip322::Verifier::new()
+        .allow_simple(true)
+        .allow_legacy(true)
+        .allow_p2sh_simple(true)
+        .allow_full(false)
+        .allow_bip137_segwit(false)
+        .allow_proof_of_funds(false)
+        .allow_interpreter(false)
+        .require_unconstrained(true)
+        .verify(&address.assume_checked(), message, signature)
+        .is_valid_unconstrained()
 }

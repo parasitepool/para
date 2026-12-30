@@ -32,26 +32,47 @@ impl TestAccount {
         }
     }
 
+    fn parse_address(address: &str) -> Address {
+        Address::from_str(address).unwrap().assume_checked()
+    }
+
     pub fn sign_update(&self, address: String, ln_address: &str) -> String {
-        sign_simple_encoded(&address, ln_address, &[self.private_key.to_wif()], None).unwrap()
+        let address = Self::parse_address(&address);
+        sign_simple(&address, ln_address, &[self.private_key], None)
+            .unwrap()
+            .to_string()
     }
 
     pub fn sign_metadata(&self, address: &str, metadata: &serde_json::Value) -> String {
+        let address = Self::parse_address(address);
         let message = serde_json::to_string(metadata).unwrap();
-        sign_simple_encoded(address, &message, &[self.private_key.to_wif()], None).unwrap()
+        sign_simple(&address, &message, &[self.private_key], None)
+            .unwrap()
+            .to_string()
     }
 
     pub fn sign_update_legacy(&self, ln_address: &str) -> Result<String, Error> {
-        let secp = Secp256k1::new();
-        let message = ln_address;
+        let address = Self::parse_address(&self.legacy_address);
+        Ok(sign_legacy(&address, ln_address, &self.private_key)?.to_string())
+    }
 
+    pub fn sign_bip137(&self, base_flag: u8, message: &str) -> String {
+        let secp = Secp256k1::new();
         let msg_hash = bitcoin::sign_message::signed_msg_hash(message);
         let secp_message = bitcoin::secp256k1::Message::from_digest(msg_hash.to_byte_array());
-
         let signature = secp.sign_ecdsa_recoverable(&secp_message, &self.private_key.inner);
-        let msg_signature = MessageSignature::new(signature, true);
+        let (recid, compact) = signature.serialize_compact();
+        let mut bytes = [0u8; 65];
+        bytes[0] = base_flag + u8::try_from(recid.to_i32()).unwrap();
+        bytes[1..].copy_from_slice(&compact);
+        general_purpose::STANDARD.encode(bytes)
+    }
 
-        Ok(general_purpose::STANDARD.encode(msg_signature.serialize()))
+    pub fn sign_p2sh_simple(&self, message: &str) -> String {
+        let address = Self::parse_address(&self.wrapped_segwit_address);
+        let full = sign_full(&address, message, &[self.private_key], None).unwrap();
+        let witness = &full.as_transaction().unwrap().input[0].witness;
+        general_purpose::STANDARD.encode(bitcoin::consensus::serialize(witness))
     }
 }
 
@@ -286,63 +307,137 @@ async fn account_update_endpoint_new_account_with_signature() {
 }
 
 #[test]
-fn account_bip322_signature_prefix() {
+fn account_bip322_signature_formats() {
+    #[track_caller]
+    fn case(address: &str, signature: &str, expected: bool) {
+        assert_eq!(verify_signature(address, "foo", signature), expected);
+    }
+
     let account = TestAccount::new();
-    let message = "foo";
-    let signature = account.sign_update(account.native_segwit_address.clone(), message);
-    let signature_without_prefix = signature
-        .strip_prefix(bip322::SIMPLE_SIGNATURE_PREFIX)
+    let other_account = TestAccount::new();
+    let native = TestAccount::parse_address(&account.native_segwit_address);
+    let taproot = TestAccount::parse_address(&account.taproot_address);
+    let wrapped = TestAccount::parse_address(&account.wrapped_segwit_address);
+
+    let native_simple = sign_simple(&native, "foo", &[account.private_key], None).unwrap();
+    case(
+        &account.native_segwit_address,
+        &native_simple.to_string(),
+        true,
+    );
+    case(
+        &account.native_segwit_address,
+        &native_simple.to_unprefixed_base64(),
+        true,
+    );
+
+    let taproot_simple = sign_simple(&taproot, "foo", &[account.private_key], None).unwrap();
+    case(&account.taproot_address, &taproot_simple.to_string(), true);
+    case(
+        &account.taproot_address,
+        &taproot_simple.to_unprefixed_base64(),
+        true,
+    );
+
+    let p2sh_simple = account.sign_p2sh_simple("foo");
+    case(&account.wrapped_segwit_address, &p2sh_simple, true);
+    case(
+        &account.wrapped_segwit_address,
+        &format!("{}{}", bip322::SIMPLE_SIGNATURE_PREFIX, p2sh_simple),
+        false,
+    );
+
+    let legacy_sig = account.sign_update_legacy("foo").unwrap();
+    case(&account.legacy_address, &legacy_sig, true);
+
+    let secp = Secp256k1::new();
+    let mut uncompressed_key = account.private_key;
+    uncompressed_key.compressed = false;
+    let uncompressed_address = Address::from_script(
+        &ScriptBuf::new_p2pkh(&uncompressed_key.public_key(&secp).pubkey_hash()),
+        Network::Testnet,
+    )
+    .unwrap();
+    let uncompressed_sig = sign_legacy(&uncompressed_address, "foo", &uncompressed_key)
         .unwrap()
         .to_string();
+    case(&uncompressed_address.to_string(), &uncompressed_sig, true);
 
-    assert!(verify_signature(
+    case("foo", &native_simple.to_string(), false);
+    case(
+        &account.legacy_address,
+        &other_account.sign_update_legacy("foo").unwrap(),
+        false,
+    );
+
+    let native_full = sign_full(&native, "foo", &[account.private_key], None).unwrap();
+    case(
         &account.native_segwit_address,
-        message,
-        &signature,
-    ));
-    assert!(verify_signature(
+        &native_full.to_string(),
+        false,
+    );
+    case(
         &account.native_segwit_address,
-        message,
-        &signature_without_prefix,
-    ));
+        &native_full.to_unprefixed_base64(),
+        false,
+    );
+
+    let wrapped_full = sign_full(&wrapped, "foo", &[account.private_key], None).unwrap();
+    case(
+        &account.wrapped_segwit_address,
+        &wrapped_full.to_string(),
+        false,
+    );
+    case(
+        &account.wrapped_segwit_address,
+        &wrapped_full.to_unprefixed_base64(),
+        false,
+    );
+
+    case(
+        &account.wrapped_segwit_address,
+        &account.sign_bip137(35, "foo"),
+        false,
+    );
+    case(
+        &account.native_segwit_address,
+        &account.sign_bip137(39, "foo"),
+        false,
+    );
+
+    let proof_input = ProofInput {
+        outpoint: OutPoint::new(
+            "0000000000000000000000000000000000000000000000000000000000000001"
+                .parse()
+                .unwrap(),
+            0,
+        ),
+        prevout: TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: native.script_pubkey(),
+        },
+        prev_tx: None,
+        private_keys: vec![account.private_key],
+        witness_script: None,
+    };
+    let pof = sign_pof(&native, "foo", &[account.private_key], None, &[proof_input]).unwrap();
+    case(&account.native_segwit_address, &pof.to_string(), false);
+    case(
+        &account.native_segwit_address,
+        &pof.to_unprefixed_base64(),
+        false,
+    );
 }
 
 #[test]
 fn account_bip322_signature_inconclusive() {
-    let account = TestAccount::new();
-    let mut witness = bitcoin::Witness::new();
-    witness.push([]);
-    let mut buffer = Vec::new();
-    witness.consensus_encode(&mut buffer).unwrap();
-    let signature = format!(
-        "{}{}",
-        bip322::SIMPLE_SIGNATURE_PREFIX,
-        general_purpose::STANDARD.encode(buffer),
-    );
+    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let address = Address::p2wsh(&witness_script, Network::Testnet);
+    let witness = Witness::from_slice(&[witness_script.as_bytes()]);
+    let signature = bip322::Proof::Simple(witness).to_string();
 
-    assert_eq!(
-        bip322::verify_simple_encoded(&account.wrapped_segwit_address, "foo", &signature).unwrap(),
-        bip322::Verification::Inconclusive,
-    );
-    assert!(!verify_signature(
-        &account.wrapped_segwit_address,
-        "foo",
-        &signature,
-    ));
-}
-
-#[test]
-fn account_legacy_signature_wrong_key() {
-    let account = TestAccount::new();
-    let other_account = TestAccount::new();
-    let message = "foo";
-    let signature = other_account.sign_update_legacy(message).unwrap();
-
-    assert!(!verify_signature(
-        &account.legacy_address,
-        message,
-        &signature,
-    ));
+    assert!(bip322::verify_simple(&address, "foo", &signature).is_inconclusive());
+    assert!(!verify_signature(&address.to_string(), "foo", &signature));
 }
 
 #[tokio::test]
@@ -453,8 +548,7 @@ async fn account_address_type_wrapped() {
 
     let test_account = TestAccount::new();
     let ln_address = "newuser@getalby.com";
-    let signature =
-        test_account.sign_update(test_account.wrapped_segwit_address.clone(), ln_address);
+    let signature = test_account.sign_p2sh_simple(ln_address);
 
     let update_request = AccountUpdate {
         btc_address: test_account.wrapped_segwit_address.clone(),
@@ -544,49 +638,21 @@ async fn account_signature_invalid() {
     case(
         &server,
         &test_account.native_segwit_address,
-        sign_simple_encoded(
-            &other_account.native_segwit_address,
-            ln_address,
-            &[other_account.private_key.to_wif()],
-            None,
-        )
-        .unwrap(),
+        other_account.sign_update(other_account.native_segwit_address.clone(), ln_address),
     )
     .await;
-
-    let address = Address::from_str(&test_account.wrapped_segwit_address)
-        .unwrap()
-        .assume_checked();
-    let to_spend = bip322::create_to_spend(&address, ln_address).unwrap();
-    let to_sign = bip322::create_to_sign(&to_spend, None, bip322::LockParams::default()).unwrap();
-    let witness = bip322::create_message_signature_p2wpkh(
-        &to_sign,
-        &other_account.private_key,
-        &to_spend.output[0],
-        0,
-        true,
-    )
-    .unwrap();
-    let mut buffer = Vec::new();
-    witness.consensus_encode(&mut buffer).unwrap();
 
     case(
         &server,
         &test_account.wrapped_segwit_address,
-        general_purpose::STANDARD.encode(buffer),
+        other_account.sign_p2sh_simple(ln_address),
     )
     .await;
 
     case(
         &server,
         &test_account.taproot_address,
-        sign_simple_encoded(
-            &test_account.taproot_address,
-            ln_address,
-            &[other_account.private_key.to_wif()],
-            None,
-        )
-        .unwrap(),
+        other_account.sign_update(other_account.taproot_address.clone(), ln_address),
     )
     .await;
 }
